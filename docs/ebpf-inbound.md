@@ -172,8 +172,9 @@ Field behavior:
   kernel tables. Once they differ, each data plane gets its own: the shared
   packet-rewrite plane stops borrowing the cgroup's table, and with
   `local.data-plane: tc` and `shared.data-plane: socket_assign` the shared TC
-  path reads a table of its own. The DNS fake-ip exemption and the TUN
-  coexistence policy use every role's rule sets together.
+  path reads a table of its own. The TUN coexistence policy uses every role's
+  rule sets together. Bypass applies to real destination IPs only and does not
+  trigger an upstream lookup before answering a Fake IP query.
 - `bypass-tun-direct`: whether a destination this inbound bypasses is
   connected directly when a TUN listener claims it anyway. Defaults to true.
 - `fakeip-icmp`: `off` (default) leaves ICMP alone, `reply` answers ICMP Echo
@@ -483,9 +484,8 @@ destinations off the TUN device in every mode.
 
 The gate governs this one handler, not the feature. Traffic that takes the eBPF
 fast path never reaches the tunnel to be gated, so the kernel keeps bypassing it
-under global mode, and the DNS middleware still answers a bypassed destination
-with its real address rather than a fake one in every mode. What the gate buys is
-that a flow arriving through TUN is routed by the mode the user selected.
+under global mode. DNS answers still follow the Fake IP filter. A flow arriving
+through TUN is routed by the mode the user selected.
 
 Several eBPF inbounds can run at once -- the listener parser only rejects
 duplicate names -- so the published state is a union keyed by publishing
