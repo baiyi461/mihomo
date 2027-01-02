@@ -203,7 +203,7 @@ func strategyRoundRobin(url string, preferUDP, preferIPv6 bool) strategyFn {
 // candidates rewrites the mapping every time a probe lands, migrating live
 // sessions onto different nodes during the very window after a config load or
 // provider refresh when the most flows are being established. Preferences are
-// applied where ranking is already time-varying (url-test, smart, round-robin);
+// applied where ranking is already time-varying (url-test, round-robin);
 // here a node that cannot carry the traffic is handled by the normal
 // alive/dead path instead. preferUDP/preferIPv6 stay in the signature so the
 // call site hands every strategy the same group options, and so

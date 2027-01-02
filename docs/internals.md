@@ -1,7 +1,6 @@
 # 实现细节
 
-本文件是 [README](../README.md) 里 eBPF 入站、smart 选择器和 Tailscale 入站的实现
-说明与改动记录，正常使用不需要看。英文的完整规格见 [ebpf-inbound.md](ebpf-inbound.md)。
+本文件记录 [README](../README.md) 中 eBPF 入站的实现细节，正常使用不需要看。英文的完整规格见 [ebpf-inbound.md](ebpf-inbound.md)。
 
 ## eBPF 入站是怎么做的
 
@@ -79,17 +78,9 @@ eBPF 后端以 [CHIZI-0618/sing-box](https://github.com/CHIZI-0618/sing-box) 的
 - **热点网卡重配置事务化**（`aaf7146b`）：先建候选挂载再提交，失败整体回滚，不再出现"旧的拆了新的没挂上"的半残状态。
 - 启动日志里打印解析后的 UID 区间（`4af7ae48`）。
 
-## Tailscale
-
-上游的 `type: tailscale` 只有出站。这里把 tsnet 的 fallback TCP/UDP 流处理接到了 mihomo 的 tunnel 上，从 tailnet 进来的流量因此会走规则引擎。netstack 本身就处理 subnet 流量，所以 Subnet Router 和 Exit Node 是顺带就有的。
-
-还修了一个 TUN 模式下的直连问题：上游把 magicsock 的 UDP socket 交给 outbound dialer，于是被 `auto-detect-interface` 用 `SO_BINDTODEVICE` 绑到了默认出口网卡上。绑了网卡的 socket 收不到从其他本地网卡（比如自家 LAN）到达的 disco 包，同一个局域网里的两台设备也只能走 DERP 中继，实测从 4 ms 恶化到 250 ms。现在默认不绑，只有显式配了 `interface-name` / `routing-mark` 或存在 socket hook（CMFA）时才保留原行为。
-
 ## WebUI 控制面与转发隔离
 
-- `/tailscale` 状态只读取独立的小快照，不等待 tsnet 启动锁，也不调用会扫描 WireGuard 状态的 LocalAPI Status。快照复用 IPN watcher：首次收取 NetMap，此后请求 self 变更而非反复序列化全部 peers。打开状态页不会启动或唤醒未使用的 Tailscale 出站；登录/退出才进行控制操作，启动等待有超时并共享同一个在途任务。
-- 账号按本机 `Self.User` 匹配 `UserProfile.ID`，不会取 Tailnet 用户表中的第一项。它代表设备注册属主，不是查看网页的浏览器账号；身份缺失时留空，不猜测团队成员。进入 NeedsLogin 时清除旧账号。
-- 首页改用 `/connections/summary`、`/overview`、`/ebpf/summary`。连接摘要读原子计数和连接数，RSS 最多每秒按需采样；出口链最多 32 层，概览不为展示而选择 Smart/LoadBalance 节点，不展开所有代理、连接与规则。
+- 首页使用 `/connections/summary`、`/overview`、`/ebpf/summary`。连接摘要读取原子计数和连接数，RSS 最多每秒按需采样；出口链最多 32 层，概览不展开所有代理、连接与规则。
 - `/connections/sources` 按来源 IP 汇总经内核的流量（含已关闭连接，启动或重置统计后清零），供模块的设备页显示每台共享设备的累计流量，速率由前端两次采样相减得出。连接建立时查一次所属来源的计数器（最多记 4096 个来源），之后每次读写只多一次原子加；只统计计入总流量的连接，链式代理与内核自身 DNS 的连接不重复计。读接口只读计数器，不遍历连接表；关闭连接只释放一次计数器引用，没人读取时没有任何后台任务。没有连接在用、且最后一条连接关闭超过 1 小时的来源会被清掉（离开的设备、轮换掉的 IPv6 临时地址），之后再出现时从零计起；清理不用定时器，读接口时或计数表满时顺带进行，最多每分钟一次。重置统计时没有连接的来源立即清掉。
 - `/ebpf` 仍保留手动详细诊断：只允许一个在途扫描，跨表共享 100 ms 检查预算，每表最多检查 16,384 个 key，定期响应取消，不持数据面锁遍历全部 map。它不是硬实时保证，单次系统调用和调度仍可能延迟。
 - 实时日志消费者满载时丢弃该消费者的新事件，不反压代理流量；普通 Observable 的可靠传递语义不变。info 订阅不再隐式启用所有 debug 格式化。本地日志输出仍遵循所设日志等级。

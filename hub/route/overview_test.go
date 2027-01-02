@@ -7,7 +7,6 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/tunnel"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -25,18 +24,6 @@ func (proxy *overviewProxy) Adapter() C.ProxyAdapter { return proxy }
 func (proxy *overviewProxy) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	proxy.lastTouch = touch
 	return proxy.next
-}
-
-func TestOverviewExitDoesNotTouchProvidersOrSelectSmartNodes(t *testing.T) {
-	smart := &overviewProxy{name: "smart", kind: C.Smart}
-	selector := &overviewProxy{name: "GLOBAL", kind: C.Selector, next: smart}
-	direct := &overviewProxy{name: "DIRECT", kind: C.Direct}
-	proxies := map[string]C.Proxy{"GLOBAL": selector, "DIRECT": direct}
-	assert.Equal(t, overviewExit{Chain: []string{"GLOBAL", "smart"}, Smart: true}, overviewExitChain(tunnel.Global, nil, proxies))
-	assert.False(t, selector.lastTouch)
-	assert.Equal(t, overviewExit{Chain: []string{"DIRECT"}}, overviewExitChain(tunnel.Direct, nil, proxies))
-	selector.next = selector
-	assert.Equal(t, []string{"GLOBAL"}, overviewExitChain(tunnel.Global, nil, proxies).Chain)
 }
 
 func TestOverviewAuthentication(t *testing.T) {

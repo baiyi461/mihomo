@@ -1,6 +1,6 @@
 # 省电与稳定性复核（2026-10-20）
 
-复核起点：`ac01df89`。从全仓生产代码中的定时器、后台循环、重试与关闭路径入手，重点检查流量统计、DNS、provider 健康检查、Smart 调度、资源更新、NTP、网络切换、TUN、eBPF 和连接维护。此记录是代码审查与回归验证，不是实机功耗测量。
+复核起点：`ac01df89`。从全仓生产代码中的定时器、后台循环、重试与关闭路径入手，重点检查流量统计、DNS、provider 健康检查、资源更新、NTP、网络切换、TUN、eBPF 和连接维护。此记录是代码审查与回归验证，不是实机功耗测量。
 
 ## 修复的问题
 
@@ -16,7 +16,7 @@
 
 ## 复核依据
 
-- Provider、资源更新、Smart 调度与 NTP 使用后台暂停状态；检查其取消、恢复、退避与并发任务合并路径。
+- Provider、资源更新与 NTP 使用后台暂停状态；检查其取消、恢复、退避与并发任务合并路径。
 - TUN 和 eBPF 网络监控使用事件通知；eBPF 保留低频漂移检查与故障退避，UDP 维护保留分批预算。
 - DNS 连接池的空闲过期由实际池内容驱动；控制器流式响应的定时器随请求结束而停止。
 - OpenVPN、SMUX、Sudoku 和 Hysteria 的协议保活、端口跳跃属于已建立连接的维护；本次主要消除无任务维护与无网络探测。
@@ -24,7 +24,7 @@
 ## 验证
 
 - Linux：`CGO_ENABLED=0 SKIP_INTEROP_TEST=1 go test -tags with_gvisor,with_ebpf ./...`。
-- 竞态检测覆盖 DNS、流量统计、AnyTLS、FakeTCP、eBPF 监听器，以及 provider、Smart、power、netchange、resource、health、TUN 和控制器。
+- 竞态检测覆盖 DNS、流量统计、AnyTLS、FakeTCP、eBPF 监听器，以及 provider、power、netchange、resource、health、TUN 和控制器。
 - 新增确定性虚拟时间测试，检查空闲后恢复采样、取消后跳过回调、AnyTLS 最小会话保留、重复清理、扫描限频和独立 TCP 释放期限；另检查迟到拨号与断网事件取消测速。
 - eBPF root 集成测试覆盖 `common/ebpf` 与 `listener/sing_ebpf`，使用私有 mount/bpffs 和测试网络环境。
 - Windows 测试与构建；Linux/arm64、Android/arm64、Darwin/arm64 交叉构建；相关包 `go vet`。

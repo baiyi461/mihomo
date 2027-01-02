@@ -1,6 +1,6 @@
 # BPF optimization validation (2026-09-08)
 
-Baseline: `72d70f10` on Alpha, following the smart and eBPF upstream merges.
+Baseline: `72d70f10` on Alpha, following the eBPF upstream merge.
 Toolchain: Android NDK r29, Clang 21.0.0, existing `-mcpu=v1` build flags.
 Device: ADB-connected U30 Air, arm64, Android kernel `5.4.254-android12-9-g1cf433218600`, Magisk root.
 

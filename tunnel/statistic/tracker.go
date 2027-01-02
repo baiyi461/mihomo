@@ -49,98 +49,11 @@ type TrackerInfo struct {
 	RulePayload     string       `json:"rulePayload"`
 	MaxUploadRate   atomic.Int64 `json:"maxUploadRate"`
 	MaxDownloadRate atomic.Int64 `json:"maxDownloadRate"`
-
-	// When payload last moved each way, in Unix nanoseconds; zero if it never
-	// has. Kept out of the API: they exist for AwaitingReply.
-	LastUpload   atomic.Int64 `json:"-"`
-	LastDownload atomic.Int64 `json:"-"`
-}
-
-// AwaitingReply reports whether the last payload on the connection went out and
-// nothing has come back for at least d -- the one shape a connection stuck on a
-// dead relay has that a working one does not.
-//
-// Silence alone is not that shape. A connection whose last exchange was an
-// answer is idle, not stuck, and so is one that has carried nothing. Neither is
-// a connection still sending: a write through a dead relay blocks once the send
-// buffer fills, so writes that keep completing are still being carried, even
-// through an upload the far end will only answer at the end.
-func (t *TrackerInfo) AwaitingReply(now time.Time, d time.Duration) bool {
-	sent := t.LastUpload.Load()
-	if sent == 0 || t.LastDownload.Load() >= sent {
-		return false
-	}
-	return now.UnixNano()-sent >= int64(d)
-}
-
-// ReplyPending reports whether the last payload went out with nothing back
-// since, however recently: a connection AwaitingReply accepts once enough time
-// passes. Without one, only a new upload can make a connection look stuck.
-func (t *TrackerInfo) ReplyPending() bool {
-	sent := t.LastUpload.Load()
-	return sent != 0 && t.LastDownload.Load() < sent
-}
-
-func noteTraffic(stamp *atomic.Int64, n int64) {
-	if n > 0 {
-		stamp.Store(time.Now().UnixNano())
-	}
-}
-
-// stampInitialTraffic dates bytes counted before tracking began to when it
-// began, which is when they moved to within a dial.
-func (t *TrackerInfo) stampInitialTraffic(uploadTotal, downloadTotal int64) {
-	if uploadTotal > 0 {
-		t.LastUpload.Store(t.Start.UnixNano())
-	}
-	if downloadTotal > 0 {
-		t.LastDownload.Store(t.Start.UnixNano())
-	}
 }
 
 // stallWindow bounds how quickly a payload-less connection must close to
 // count as a stall rather than an idle keep-alive.
 const stallWindow = 8 * time.Second
-
-const (
-	megabyteSize = 1 << 20
-	// A pause this long ends a run of downloading. What comes after it is
-	// another response, and the wait in between says nothing about the path.
-	megabyteRunGap = time.Second
-)
-
-// megabyteTimer times the first megabyte a connection downloads in one run,
-// that is without a pause of megabyteRunGap. Counting from the first byte of
-// the run leaves out the wait for the response to begin, which latency already
-// measures, and restarting after a pause keeps a connection that carries many
-// small answers from adding its idle time up to a megabyte that looks slow.
-type megabyteTimer struct {
-	done  atomic.Bool
-	mu    sync.Mutex
-	start int64
-	last  int64
-	bytes int64
-}
-
-// note counts n bytes downloaded at now, in Unix nanoseconds, and returns how
-// long the megabyte took the one time a run completes it.
-func (t *megabyteTimer) note(n, now int64) (time.Duration, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.done.Load() {
-		return 0, false
-	}
-	if t.bytes == 0 || now-t.last >= int64(megabyteRunGap) {
-		t.start, t.bytes = now, 0
-	}
-	t.last = now
-	t.bytes += n
-	if t.bytes < megabyteSize {
-		return 0, false
-	}
-	t.done.Store(true)
-	return max(time.Duration(now-t.start), time.Millisecond), true
-}
 
 type tcpTracker struct {
 	C.Conn `json:"-"`
@@ -155,24 +68,6 @@ type tcpTracker struct {
 
 	uploadBucketWindow   *bucketWindow
 	downloadBucketWindow *bucketWindow
-	megabyte             megabyteTimer
-}
-
-// noteMegabyte feeds the download to the first-megabyte timer while somebody
-// listens for its result and the connection has not produced it yet. It runs
-// after noteTraffic has stamped LastDownload and takes its time from there, so
-// the read path does not read the clock again.
-func (tt *tcpTracker) noteMegabyte(download int64) {
-	if download <= 0 || tt.megabyte.done.Load() {
-		return
-	}
-	hook := tt.manager.megabyteHook.Load()
-	if hook == nil {
-		return
-	}
-	if took, ok := tt.megabyte.note(download, tt.LastDownload.Load()); ok {
-		(*hook)(tt, took)
-	}
 }
 
 func (tt *tcpTracker) ID() string {
@@ -191,9 +86,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 		tt.source.addDownload(download)
 	}
 	tt.DownloadTotal.Add(download)
-	noteTraffic(&tt.LastDownload, download)
 	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
-	tt.noteMegabyte(download)
 	return n, err
 }
 
@@ -205,9 +98,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 		tt.source.addDownload(download)
 	}
 	tt.DownloadTotal.Add(download)
-	noteTraffic(&tt.LastDownload, download)
 	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
-	tt.noteMegabyte(download)
 	return
 }
 
@@ -218,9 +109,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 			tt.source.addDownload(download)
 		}
 		tt.DownloadTotal.Add(download)
-		noteTraffic(&tt.LastDownload, download)
 		tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
-		tt.noteMegabyte(download)
 	}}
 }
 
@@ -232,7 +121,6 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 		tt.source.addUpload(upload)
 	}
 	tt.UploadTotal.Add(upload)
-	tt.manager.noteUpload(&tt.LastUpload, upload)
 	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
 	return n, err
 }
@@ -245,7 +133,6 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 		tt.source.addUpload(upload)
 	}
 	tt.UploadTotal.Add(upload)
-	tt.manager.noteUpload(&tt.LastUpload, upload)
 	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
 	return
 }
@@ -257,7 +144,6 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 			tt.source.addUpload(upload)
 		}
 		tt.UploadTotal.Add(upload)
-		tt.manager.noteUpload(&tt.LastUpload, upload)
 		tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
 	}}
 }
@@ -338,14 +224,6 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		downloadBucketWindow: newBucketWindow(10, 100),
 	}
 
-	t.stampInitialTraffic(uploadTotal, downloadTotal)
-	// Only a smart group asks how fast the megabyte arrived, and only a smart
-	// group names the site a dial is for. Without one the timer starts out
-	// finished, which leaves the read path a single load.
-	if metadata.WildcardTarget == "" {
-		t.megabyte.done.Store(true)
-	}
-
 	if pushToManager {
 		// Only trackers that feed the manager totals count per source;
 		// dialer-proxy and DNS trackers would count the same bytes twice.
@@ -399,7 +277,6 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 		ut.source.addDownload(download)
 	}
 	ut.DownloadTotal.Add(download)
-	noteTraffic(&ut.LastDownload, download)
 	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
 	return n, addr, err
 }
@@ -412,7 +289,6 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 		ut.source.addDownload(download)
 	}
 	ut.DownloadTotal.Add(download)
-	noteTraffic(&ut.LastDownload, download)
 	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
 	return
 }
@@ -425,7 +301,6 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 		ut.source.addUpload(upload)
 	}
 	ut.UploadTotal.Add(upload)
-	ut.manager.noteUpload(&ut.LastUpload, upload)
 	ut.TrackerInfo.MaxUploadRate.Store(ut.uploadBucketWindow.updateMaxRate(upload))
 	return n, err
 }
@@ -467,8 +342,6 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		uploadBucketWindow:   newBucketWindow(10, 100),
 		downloadBucketWindow: newBucketWindow(10, 100),
 	}
-
-	ut.stampInitialTraffic(uploadTotal, downloadTotal)
 
 	if pushToManager {
 		ut.source = manager.sourceCounterFor(metadata)

@@ -1,6 +1,6 @@
 // Package netchange fans out the work that has to happen when the default
 // network interface changes. Dropping the interface and resolver caches alone
-// is not enough: a urltest, fallback or smart group keeps routing to whichever
+// is not enough: a urltest or fallback group keeps routing to whichever
 // node won on the *previous* link until its health check interval elapses, so
 // every provider is re-probed as part of the same notification.
 package netchange

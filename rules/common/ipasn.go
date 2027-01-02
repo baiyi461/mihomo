@@ -29,7 +29,7 @@ func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin
 	}
 
 	asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
-	// preventing smart duplicate lookup
+	// preventing duplicate lookup
 	var asnInfo string
 	if asn == "" {
 		asnInfo = "unknown"

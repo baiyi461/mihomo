@@ -10,7 +10,6 @@ import (
 
 type overviewExit struct {
 	Chain []string `json:"chain"`
-	Smart bool     `json:"smart"`
 }
 
 func overviewExitChain(mode tunnel.TunnelMode, rules []C.Rule, proxies map[string]C.Proxy) overviewExit {
@@ -33,9 +32,6 @@ func overviewExitChain(mode tunnel.TunnelMode, rules []C.Rule, proxies map[strin
 		seen[proxy.Name()] = true
 		exit.Chain = append(exit.Chain, proxy.Name())
 		switch proxy.Type() {
-		case C.Smart:
-			exit.Smart = true
-			return exit
 		case C.LoadBalance:
 			return exit
 		case C.Selector, C.Fallback, C.URLTest, C.Relay:

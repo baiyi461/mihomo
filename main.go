@@ -233,9 +233,6 @@ func main() {
 		updater.RegisterGeoUpdater()
 	}
 
-	if updater.LgbmAutoUpdate() {
-		updater.RegisterLgbmUpdater()
-	}
 
 	if postDown != "" {
 		defer func() {

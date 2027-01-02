@@ -127,7 +127,7 @@ jobs:
 
     - name: Set variables
       run: |
-        VERSION="alpha-smart-$(git rev-parse --short HEAD)-ebpf"
+        VERSION="alpha-$(git rev-parse --short HEAD)-ebpf"
         VERSION="${VERSION//\//-}"
         PackageVersion="$(curl -s "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" | jq -r '.tag_name' | sed 's/v//g' | awk -F '.' '{$NF = $NF + 1; print}' OFS='.').${VERSION/-/.}"
         if [ -n "${{ github.event.inputs.version }}" ]; then
@@ -135,7 +135,7 @@ jobs:
           PackageVersion="${VERSION#v}"
         fi
         echo "VERSION=${VERSION}" >> $GITHUB_ENV
-        echo "PackageVersion=${PackageVersion}-smart" >> $GITHUB_ENV
+        echo "PackageVersion=${PackageVersion}" >> $GITHUB_ENV
       
         echo "BUILDTIME=$(date)" >> $GITHUB_ENV
         echo "CGO_ENABLED=0" >> $GITHUB_ENV
@@ -317,17 +317,12 @@ jobs:
       
     - run: |
         cat > release.txt << 'EOF'
-        **[声明]** 本分支是在上游代码的基础上增加Smart策略组功能，关于Smart策略组的任何问题均与上游无关!
-        **[Announcement]** This branch is based on the upstream code to add Smart Groups functionality, any questions about Smart Groups are not related to the upstream!
-
         Release created at  ${{ env.BUILDTIME }}
         Synchronize ${{ github.ref_name }} branch code updates, keeping only the latest version
         <br>
         [我应该下载哪个文件? / Which file should I download?](https://github.com/MetaCubeX/mihomo/wiki/FAQ)
         [二进制文件筛选 / Binary file selector](https://metacubex.github.io/Meta-Docs/startup/#_1)
         [查看文档 / Docs](https://metacubex.github.io/Meta-Docs/)
-
-        [Smart 策略组使用 / Smart Group Introduce](https://github.com/vernesong/OpenClash/releases/tag/mihomo)
 
         EOF
 
@@ -336,7 +331,7 @@ jobs:
       if: ${{  success() }}
       with:
         tag_name: Prerelease-${{ github.ref_name }}
-        name: "Mihomo ${{ github.ref_name }} with Smart Group"
+        name: "Mihomo ${{ github.ref_name }}"
         files: |
           bin/*
         prerelease: true

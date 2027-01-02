@@ -13,9 +13,6 @@ func Tags() (tags []string) {
 	if NoNaive {
 		tags = append(tags, "no_naive")
 	}
-	if NoTailscale {
-		tags = append(tags, "no_tailscale")
-	}
 	if NoZeroTier {
 		tags = append(tags, "no_zerotier")
 	}

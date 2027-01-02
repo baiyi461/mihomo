@@ -32,7 +32,6 @@ func init() {
 
 type Manager struct {
 	connections   xsync.Map[string, Tracker]
-	smartTarget   xsync.Map[string, *xsync.Map[string, bool]]
 	uploadTemp    atomic.Int64
 	downloadTemp  atomic.Int64
 	uploadBlip    atomic.Int64
@@ -46,17 +45,6 @@ type Manager struct {
 	trafficActive atomic.Bool
 	trafficWake   chan struct{}
 
-	// uploadWait is closed by the next upload once UploadSignal armed it.
-	// uploadArmed lets the write path skip the lock while nobody waits.
-	uploadArmed  atomic.Bool
-	uploadWaitMu sync.Mutex
-	uploadWait   chan struct{}
-
-	// megabyteHook is told how long each TCP connection took over its first
-	// megabyte; see megabyteTimer. Nil while nobody listens, which also spares
-	// the read path the timing.
-	megabyteHook stdatomic.Pointer[func(Tracker, time.Duration)]
-
 	// Per-source traffic counters, see source.go.
 	sources     xsync.Map[netip.Addr, *sourceCounter]
 	sourceCount stdatomic.Int32
@@ -65,62 +53,10 @@ type Manager struct {
 
 func (m *Manager) Join(c Tracker) {
 	m.connections.Store(c.ID(), c)
-	m.joinSmartTarget(c)
-	// Bytes counted before tracking began are already stamped; announce them
-	// as an upload of their own, after the connection is visible to Range.
-	if c.Info().LastUpload.Load() != 0 {
-		m.signalUpload()
-	}
-}
-
-// UploadSignal returns a channel closed by the next upload on any tracked
-// connection. Arm it before scanning connections: an upload either lands in the
-// scan or closes the channel, so a waiter that found nothing to do never misses
-// the one that gives it work.
-func (m *Manager) UploadSignal() <-chan struct{} {
-	m.uploadWaitMu.Lock()
-	defer m.uploadWaitMu.Unlock()
-	if m.uploadWait == nil {
-		m.uploadWait = make(chan struct{})
-		m.uploadArmed.Store(true)
-	}
-	return m.uploadWait
-}
-
-// SetFirstMegabyteHook has hook called once for every TCP connection that
-// downloads a megabyte without pausing, with the time that megabyte took. The
-// call is made on the connection's read path: hook must return at once and
-// must not close the connection it is given. A nil hook stops the calls.
-func (m *Manager) SetFirstMegabyteHook(hook func(Tracker, time.Duration)) {
-	if hook == nil {
-		m.megabyteHook.Store(nil)
-		return
-	}
-	m.megabyteHook.Store(&hook)
-}
-
-func (m *Manager) noteUpload(stamp *atomic.Int64, n int64) {
-	noteTraffic(stamp, n)
-	if n > 0 {
-		m.signalUpload()
-	}
-}
-
-func (m *Manager) signalUpload() {
-	if !m.uploadArmed.Load() {
-		return
-	}
-	m.uploadWaitMu.Lock()
-	if m.uploadArmed.CompareAndSwap(true, false) {
-		close(m.uploadWait)
-		m.uploadWait = nil
-	}
-	m.uploadWaitMu.Unlock()
 }
 
 func (m *Manager) Leave(c Tracker) {
 	m.connections.Delete(c.ID())
-	m.leaveSmartTarget(c)
 }
 
 func (m *Manager) Get(id string) (c Tracker) {
@@ -268,50 +204,4 @@ type Snapshot struct {
 	UploadTotal   int64          `json:"uploadTotal"`
 	Connections   []*TrackerInfo `json:"connections"`
 	Memory        uint64         `json:"memory"`
-}
-
-func (m *Manager) joinSmartTarget(c Tracker) {
-	info := c.Info()
-	target := info.Metadata.SmartTarget
-
-	if target == "" {
-		return
-	}
-
-	id := c.ID()
-
-	result, _ := m.smartTarget.LoadOrStoreFn(target, func() *xsync.Map[string, bool] {
-		return xsync.NewMap[string, bool]()
-	})
-	result.Store(id, true)
-}
-
-func (m *Manager) leaveSmartTarget(c Tracker) {
-	info := c.Info()
-	target := info.Metadata.SmartTarget
-
-	if target == "" {
-		return
-	}
-
-	id := c.ID()
-
-	m.smartTarget.Compute(target, func(result *xsync.Map[string, bool], loaded bool) (*xsync.Map[string, bool], xsync.ComputeOp) {
-		if loaded {
-			result.Delete(id)
-			if result.IsEmpty() {
-				return result, xsync.DeleteOp
-			}
-			return result, xsync.UpdateOp
-		}
-		return result, xsync.CancelOp
-	})
-}
-
-func (m *Manager) RangeSmartTarget(target string, fn func(id string) bool) {
-	if result, ok := m.smartTarget.Load(target); ok {
-		result.Range(func(id string, _ bool) bool {
-			return fn(id)
-		})
-	}
 }

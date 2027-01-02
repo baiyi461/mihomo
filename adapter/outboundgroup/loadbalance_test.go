@@ -4,17 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/netip"
-	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/metacubex/bbolt"
 	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outbound"
-	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
@@ -84,20 +79,6 @@ func TestStickySessionsDistinguishesDuplicateNames(t *testing.T) {
 	}, metadata, false)
 	if first.Addr() != second.Addr() {
 		t.Fatalf("duplicate proxy names migrated sticky session from %q to %q", first.Addr(), second.Addr())
-	}
-}
-
-func TestUniqueProxiesByNameOmitsProviderCollisions(t *testing.T) {
-	first := strategyTestProxy{name: "same", addr: "one", provider: "p1", alive: true}
-	second := strategyTestProxy{name: "same", addr: "two", provider: "p2", alive: true}
-	unique := strategyTestProxy{name: "unique", addr: "three", provider: "p3", alive: true}
-
-	byName := uniqueProxiesByName([]C.Proxy{first, second, unique})
-	if _, ok := byName["same"]; ok {
-		t.Fatal("ambiguous provider name was retained in cache lookup")
-	}
-	if got := byName["unique"]; got != unique {
-		t.Fatalf("unique proxy lookup = %v, want %v", got, unique)
 	}
 }
 
@@ -302,86 +283,6 @@ func TestCapabilityDemotedIgnoresUnfinishedProbe(t *testing.T) {
 	}
 }
 
-// Smart 的持久化 store 以节点名为键，早于 provider 感知的身份而存在。同名不同
-// provider 的节点因此共享同一份持久化数据，而缓存里的名字无法判断指向哪一个。
-// uniqueProxiesByName 的契约是：宁可当作没有这条记录，也不能随手解析成迭代顺序
-// 里恰好最后出现的那个节点 —— 后者会把流量按另一个机场的历史数据来选路。
-func TestUniqueProxiesByNameDropsAmbiguousNames(t *testing.T) {
-	duplicateA := strategyTestProxy{name: "same", alive: true, addr: "endpoint-a", provider: "provider-a"}
-	duplicateB := strategyTestProxy{name: "same", alive: true, addr: "endpoint-b", provider: "provider-b"}
-	unique := strategyTestProxy{name: "unique", alive: true, addr: "endpoint-c", provider: "provider-a"}
-
-	byName := uniqueProxiesByName([]C.Proxy{duplicateA, duplicateB, unique})
-
-	if _, resolved := byName["same"]; resolved {
-		t.Fatal("有歧义的名字必须被丢弃，不能解析到任意一个节点")
-	}
-	got, resolved := byName["unique"]
-	if !resolved {
-		t.Fatal("无歧义的名字应当仍可解析")
-	}
-	if got.Addr() != unique.Addr() {
-		t.Fatalf("解析到了错误的节点：%q", got.Addr())
-	}
-
-	// 顺序不能影响结果：歧义与迭代顺序无关。
-	reordered := uniqueProxiesByName([]C.Proxy{unique, duplicateB, duplicateA})
-	if _, resolved := reordered["same"]; resolved {
-		t.Fatal("调换顺序后歧义名字又被解析出来了")
-	}
-
-	// 出现三次以上同样要丢弃，且不能因为后续重复而“复活”。
-	triple := uniqueProxiesByName([]C.Proxy{duplicateA, duplicateB, duplicateA, unique})
-	if _, resolved := triple["same"]; resolved {
-		t.Fatal("重复出现三次的名字仍被解析")
-	}
-	if _, resolved := triple["unique"]; !resolved {
-		t.Fatal("歧义名字不应影响其它名字的解析")
-	}
-
-	if len(uniqueProxiesByName([]C.Proxy{nil, unique})) != 1 {
-		t.Fatal("nil 节点应被跳过而不是引发 panic")
-	}
-}
-
-// The name index changes only when the proxies do, so it is cached with them.
-// Both the selection path and the filter need it on every connection and were
-// each rebuilding two maps over the whole pool.
-//
-// Invalidation is not covered here: it is a single statement beside the
-// assignment it pairs with in GetProxies, and reaching it from a test needs a
-// provider whose version moves, which this package has no fixture for. Faking
-// the clear would only assert the test's own stub.
-func TestProxyNameIndexIsCachedWithTheProxies(t *testing.T) {
-	gb := &GroupBase{}
-	gb.providerProxies = strategyProxies("node-a", "node-b")
-	gb.providerVersions = []uint32{}
-
-	proxies, first := gb.GetProxiesByName(false)
-	if len(proxies) != 2 || first["node-a"] == nil {
-		t.Fatalf("index = %v over %d proxies", first, len(proxies))
-	}
-	_, second := gb.GetProxiesByName(false)
-	if reflect.ValueOf(first).Pointer() != reflect.ValueOf(second).Pointer() {
-		t.Fatal("the index was rebuilt for an unchanged proxy list")
-	}
-
-}
-
-// A caller holding a slice that is not the group's own gets an index over what
-// it actually passed, not the cached one.
-func TestProxyIndexForAForeignSliceIsNotTheCachedOne(t *testing.T) {
-	s := &Smart{GroupBase: &GroupBase{}}
-	s.providerProxies = strategyProxies("node-a")
-	s.proxiesByName = uniqueProxiesByName(s.providerProxies)
-
-	foreign := strategyProxies("node-z")
-	got := s.proxyIndexFor(foreign)
-	if got["node-z"] == nil || got["node-a"] != nil {
-		t.Fatalf("index = %v, want it to describe the slice that was passed", got)
-	}
-}
-
 const testUrl = "https://www.gstatic.com/generate_204"
 
 // Upstream builds these from identical DIRECT adapters and tells them apart by
@@ -518,158 +419,4 @@ func TestLoadBalanceHashKeyRejectsUnusableConfigs(t *testing.T) {
 	_, err = NewLoadBalance(GroupCommonOption{Name: "lb"},
 		LoadBalanceOption{Strategy: "consistent-hashing", HashKey: "nonsense"}, nil, nil)
 	require.ErrorIs(t, err, errHashKey)
-}
-
-type filterOrderProxy struct {
-	C.Proxy
-	name string
-}
-
-func (p *filterOrderProxy) Name() string { return p.name }
-
-func (p *filterOrderProxy) AliveForTestUrl(string) bool { return true }
-
-func TestFilterProxiesPutsSuspectedBehindUnrankedCandidates(t *testing.T) {
-	db, err := bbolt.Open(t.TempDir()+"/smart.db", 0o600, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	store := smart.NewStore(db)
-	watcher := smart.NewExitWatcher(smart.ExitWatcherOptions{Name: "exit-order-test", Config: "test"})
-	now := time.Now()
-	all := make([]C.Proxy, 0, 12)
-	names := make([]string, 0, 10)
-	weights := make([]float64, 0, 10)
-	for i := 0; i < 12; i++ {
-		name := fmt.Sprintf("node-%02d", i)
-		proxy := &filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: name}
-		all = append(all, proxy)
-		if i >= 10 {
-			continue
-		}
-		names = append(names, name)
-		weights = append(weights, 1)
-		watcher.StoreTarget("*.example.test", name, smart.ExitInfo{Region: "hk", Key: name}, now)
-		watcher.Note("*.example.test", name)
-		if i == 0 {
-			watcher.StoreTarget("*.example.test", "control", smart.ExitInfo{Region: "us", Key: "control-exit"}, now)
-			watcher.NoteSuccess("*.example.test", "control")
-		}
-	}
-
-	s := &Smart{
-		GroupBase:  NewGroupBase(GroupBaseOption{Name: "exit-order-test"}),
-		store:      store,
-		exitWatch:  watcher,
-		testUrl:    testUrl,
-		configName: "test",
-	}
-	selected, _ := s.filterProxies(request("user", "example.test"), "*.example.test", names, weights, all, 10, false)
-	if len(selected) != 3 {
-		t.Fatalf("selected %d candidates, want 2 healthy alternatives and 1 half-open fallback", len(selected))
-	}
-	if selected[0].Name() != "node-10" || selected[1].Name() != "node-11" {
-		t.Fatalf("unranked candidates must precede suspected exits, got %q, %q", selected[0].Name(), selected[1].Name())
-	}
-	if watcher.Suspected("*.example.test", selected[2].Name()) == false {
-		t.Fatalf("last candidate %q must be the half-open fallback", selected[2].Name())
-	}
-}
-
-func TestFilterProxiesDefersCachedSuspectedNodes(t *testing.T) {
-	db, err := bbolt.Open(t.TempDir()+"/smart.db", 0o600, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	store := smart.NewStore(db)
-	watcher := smart.NewExitWatcher(smart.ExitWatcherOptions{Name: "cached-exit-order-test", Config: "test"})
-	now := time.Now()
-	target := "*.onejav.com"
-	for _, node := range []string{"jp-suspected", "jp-second"} {
-		watcher.StoreTarget(target, node, smart.ExitInfo{Region: "jp", Key: node}, now)
-		watcher.Note(target, node)
-	}
-	watcher.StoreTarget(target, "hk-control", smart.ExitInfo{Region: "hk", Key: "hk-control"}, now)
-	watcher.NoteSuccess(target, "hk-control")
-
-	all := []C.Proxy{
-		&filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: "jp-suspected"},
-		&filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: "hk-cached"},
-		&filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: "hk-fallback-1"},
-		&filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: "hk-fallback-2"},
-	}
-	group := &Smart{
-		GroupBase:  NewGroupBase(GroupBaseOption{Name: "cached-exit-order-test"}),
-		store:      store,
-		exitWatch:  watcher,
-		testUrl:    testUrl,
-		configName: "test",
-	}
-	selected, _ := group.filterProxies(request("user", "onejav.com"), target,
-		[]string{"jp-suspected", "hk-cached"}, nil, all, 3, false)
-	if len(selected) != 1 || selected[0].Name() != "hk-cached" {
-		t.Fatalf("cached selection should keep only its healthy entry, got %v", selected)
-	}
-	for _, proxy := range selected {
-		if proxy.Name() == "jp-suspected" {
-			t.Fatalf("a cached suspected candidate must stay behind available alternatives: %+v", selected)
-		}
-	}
-}
-
-func TestFilterProxiesFailsOpenWhenAllCandidatesSuspected(t *testing.T) {
-	db, err := bbolt.Open(t.TempDir()+"/smart.db", 0o600, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	store := smart.NewStore(db)
-	watcher := smart.NewExitWatcher(smart.ExitWatcherOptions{Name: "exit-fail-open-test", Config: "test"})
-	now := time.Now()
-	for _, node := range []string{"jp-01", "jp-02"} {
-		watcher.StoreTarget("*.onejav.com", node, smart.ExitInfo{Region: "jp", Key: node}, now)
-		watcher.Note("*.onejav.com", node)
-	}
-	watcher.StoreTarget("*.onejav.com", "hk-control", smart.ExitInfo{Region: "hk", Key: "hk-control"}, now)
-	watcher.NoteSuccess("*.onejav.com", "hk-control")
-	proxies := []C.Proxy{
-		&filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: "jp-01"},
-		&filterOrderProxy{Proxy: adapter.NewProxy(outbound.NewDirect()), name: "jp-02"},
-	}
-	group := &Smart{
-		GroupBase:  NewGroupBase(GroupBaseOption{Name: "exit-fail-open-test"}),
-		store:      store,
-		exitWatch:  watcher,
-		testUrl:    testUrl,
-		configName: "test",
-	}
-	selected, _ := group.filterProxies(request("user", "onejav.com"), "*.onejav.com", []string{"jp-01", "jp-02"}, []float64{1, 1}, proxies, 2, false)
-	if len(selected) != 1 || selected[0].Name() != "jp-01" {
-		t.Fatalf("all-suspected target should allow only one half-open node, got %v", selected)
-	}
-}
-
-func TestPeriodicOriginRefusalsRaiseExitSuspicion(t *testing.T) {
-	watcher := smart.NewExitWatcher(smart.ExitWatcherOptions{Name: "exit-evidence-test"})
-	now := time.Now()
-	watcher.StoreTarget("*.onejav.com", "jp-01", smart.ExitInfo{Region: "jp", Key: "exit-jp-01"}, now)
-	watcher.StoreTarget("*.onejav.com", "jp-02", smart.ExitInfo{Region: "jp", Key: "exit-jp-02"}, now)
-	group := &Smart{exitWatch: watcher}
-	target := "*.onejav.com"
-
-	group.noteExitEvidence(blameTestProxy{name: "jp-01"}, "onejav.com", target, "jp-01", smart.ReasonOriginError)
-	if watcher.Suspected(target, "jp-01") {
-		t.Fatal("one JP exit must not raise a suspicion")
-	}
-	watcher.StoreTarget(target, "hk-control", smart.ExitInfo{Region: "hk", Key: "exit-hk"}, now)
-	group.noteExitSuccess(blameTestProxy{name: "hk-control"}, "onejav.com", target, "hk-control", smart.ClassifyResponse(http.StatusOK, nil, nil, now))
-	group.noteExitEvidence(blameTestProxy{name: "jp-02"}, "onejav.com", target, "jp-02", smart.ReasonOriginError)
-	if !watcher.Suspected(target, "jp-01") {
-		t.Fatal("independent JP origin refusals must raise a suspicion")
-	}
 }

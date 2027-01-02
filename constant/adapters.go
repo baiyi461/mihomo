@@ -30,7 +30,7 @@ const (
 	Fallback
 	URLTest
 	LoadBalance
-	Smart
+	_
 
 	Shadowsocks
 	ShadowsocksR
@@ -53,7 +53,7 @@ const (
 	Naive
 	ShadowQuic
 	OpenVPN
-	Tailscale
+	_
 	ZeroTier
 	EasyTier
 	GostRelay
@@ -240,8 +240,6 @@ func (at AdapterType) String() string {
 		return "ShadowQuic"
 	case OpenVPN:
 		return "OpenVPN"
-	case Tailscale:
-		return "Tailscale"
 	case ZeroTier:
 		return "ZeroTier"
 	case EasyTier:
@@ -258,8 +256,6 @@ func (at AdapterType) String() string {
 		return "URLTest"
 	case LoadBalance:
 		return "LoadBalance"
-	case Smart:
-		return "Smart"
 	default:
 		return "Unknown"
 	}
