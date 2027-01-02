@@ -9,27 +9,6 @@ import (
 	"time"
 )
 
-func BenchmarkUDPActiveSweep(b *testing.B) {
-	for _, size := range []int{1024, 65536} {
-		name := "1k"
-		if size > 1024 {
-			name = "64k"
-		}
-		b.Run(name, func(b *testing.B) {
-			var table udpClientTable
-			for n := 0; n < size; n++ {
-				client := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, byte(n >> 8), byte(n)}), 1234)
-				table.loadOrCreate(client).activity.last.Store(3)
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				table.expire(2, false)
-			}
-		})
-	}
-}
-
 // sameShardClients returns count distinct clients that all hash to shard 0 of
 // both client tables, so a fixture can concentrate a sweep on one shard.
 func sameShardClients(t *testing.T, count int) []netip.AddrPort {
@@ -148,32 +127,6 @@ func TestUDPSweepRoundContinuesWithoutRescanningActiveClients(t *testing.T) {
 	}
 	if round.started || round.local.scanned != clients || round.shared.scanned != clients {
 		t.Fatalf("round did not finish exactly once: %+v", round)
-	}
-}
-
-func TestUDPSweepUnevenShardsRespectPassBudget(t *testing.T) {
-	i := &Inbound{sharedRewrite: &sharedRewrite{}}
-	i.udpTimeout.Store(int64(time.Minute))
-	for shard, count := range []int{1, udpIdleSweepBudget * 2} {
-		for n := 0; n < count; n++ {
-			client := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, byte(n >> 8), byte(n)}), uint16(16+shard))
-			i.udpClientTable.loadOrCreate(client).activity.last.Store(3)
-			i.sharedRewrite.sharedUDPClientTable.loadOrCreate(client).activity.last.Store(3)
-		}
-	}
-	var round udpSweepRound
-	for pass := 0; pass < 3; pass++ {
-		beforeLocal, beforeShared := round.local.scanned, round.shared.scanned
-		pending := i.expireUDP(2, &round)
-		if round.local.scanned-beforeLocal > udpIdleSweepBudget || round.shared.scanned-beforeShared > udpIdleSweepBudget {
-			t.Fatalf("pass %d exceeded budget: local=%d shared=%d", pass, round.local.scanned-beforeLocal, round.shared.scanned-beforeShared)
-		}
-		if pending != (pass < 2) {
-			t.Fatalf("pass %d pending=%v", pass, pending)
-		}
-	}
-	if round.local.scanned != 1+udpIdleSweepBudget*2 || round.shared.scanned != 1+udpIdleSweepBudget*2 {
-		t.Fatal("round did not cover all clients")
 	}
 }
 

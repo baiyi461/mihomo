@@ -3,7 +3,7 @@
 package sing_ebpf
 
 import (
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	"github.com/metacubex/mihomo/common/pool"
 	"net/netip"
 	"testing"
@@ -25,13 +25,15 @@ func TestRejectedUDPPayloadReturnedOnce(t *testing.T) {
 	for name, reject := range map[string]func([]byte){
 		"local_closed":           func(b []byte) { (&Inbound{}).NewPacket(b, benchmarkOOB(), client) },
 		"cgroup_closed":          func(b []byte) { (&Inbound{}).newCgroupPacket(b, netip.MustParseAddr("127.128.0.2"), client) },
-		"tc_missing_destination": func(b []byte) { (&Inbound{}).newTCPacket(nil, b, netip.AddrPort{}, 0, client) },
+		"tc_missing_destination": func(b []byte) { (&Inbound{}).newTCPacket(nil, b, netip.AddrPort{}, client) },
 		"tc_closed_map": func(b []byte) {
-			(&Inbound{}).newTCPacket(&ECommon.TCBackend{}, b, netip.MustParseAddrPort("1.1.1.1:443"), 0, client)
+			(&Inbound{}).newTCPacket(&MEBPF.TCBackend{}, b, netip.MustParseAddrPort("1.1.1.1:443"), client)
 		},
 		"shared_closed": func(b []byte) { (&sharedRewrite{}).NewPacket(b, nil, client) },
 		"shared_closed_map": func(b []byte) {
-			(&sharedRewrite{inbound: &Inbound{}, sharedBackend: &ECommon.SharedNetworkBackend{}}).NewPacket(b, benchmarkOOB(), client)
+			shared := &sharedRewrite{inbound: &Inbound{}}
+			shared.sharedBackend.Store(&MEBPF.SharedPacketRewriteBackend{})
+			shared.NewPacket(b, benchmarkOOB(), client)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

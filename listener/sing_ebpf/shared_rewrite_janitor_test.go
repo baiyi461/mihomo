@@ -10,7 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 )
 
 type testFlowJanitorBackend struct {
@@ -34,14 +34,14 @@ func (b *testFlowJanitorBackend) FlushReleasedFlows(time.Time, uint32) (uint32, 
 }
 
 func (b *testFlowJanitorBackend) FlowWake() <-chan struct{} { return b.wake }
-func (b *testFlowJanitorBackend) KnownFlowUsage() ECommon.MapUsage {
-	return ECommon.MapUsage{Entries: 80, Capacity: 100}
+func (b *testFlowJanitorBackend) KnownFlowUsage() MEBPF.MapUsage {
+	return MEBPF.MapUsage{Entries: 80, Capacity: 100}
 }
 func (b *testFlowJanitorBackend) TokenReservationFailures() (uint64, error) { return 0, nil }
-func (b *testFlowJanitorBackend) SweepOrphanedFlows(maxIdle time.Duration, _ uint32) (ECommon.SharedNetworkFlowSweepResult, error) {
+func (b *testFlowJanitorBackend) SweepOrphanedFlows(maxIdle time.Duration, _ uint32) (MEBPF.SharedPacketRewriteSweepResult, error) {
 	b.maxIdle.Store(int64(maxIdle))
 	count := b.sweeps.Add(1)
-	return ECommon.SharedNetworkFlowSweepResult{
+	return MEBPF.SharedPacketRewriteSweepResult{
 		Usage: b.KnownFlowUsage(), Complete: !b.partialFirst || count > 1,
 	}, b.sweepErr
 }

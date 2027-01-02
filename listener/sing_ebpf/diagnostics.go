@@ -70,26 +70,33 @@ func collectDiagnostics(detailed bool) ([]InboundDiagnostics, map[uint64][]EComm
 		}
 		var owners []ECommon.RuntimeResources
 		if detailed {
-			owners = append(owners, i.selfBypass.RuntimeResources(), i.processTracker.RuntimeResources())
+			if i.tcSelfBypass != nil {
+				owners = append(owners, backendRuntimeResources(i.tcSelfBypass.RuntimeResources()))
+			}
+			if i.processTracker != nil {
+				owners = append(owners, backendRuntimeResources(i.processTracker.RuntimeResources()))
+			}
 		}
 		if b := i.cgroupBackendInstance(); b != nil {
 			if detailed {
-				owners = append(owners, b.RuntimeResources())
+				owners = append(owners, backendRuntimeResources(b.RuntimeResources()), backendRuntimeResources(i.cgroupSelfBypass.RuntimeResources()))
 			}
 			d.Maintenance = append(d.Maintenance, b.MapMaintenance()...)
 		}
-		if b := i.tcBackend(); b != nil {
-			if detailed {
-				owners = append(owners, b.RuntimeResources())
+		if detailed {
+			i.tcDataPlaneAccess.RLock()
+			if i.tcDataPlane != nil {
+				owners = append(owners, backendRuntimeResources(i.tcDataPlane.RuntimeResources()))
 			}
-			d.Maintenance = append(d.Maintenance, b.MapMaintenance()...)
+			i.tcDataPlaneAccess.RUnlock()
 		}
+		d.Maintenance = append(d.Maintenance, i.tcMapMaintenance()...)
 		if i.sharedRewrite != nil {
 			if b := i.sharedRewrite.sharedBackendInstance(); b != nil {
 				if detailed {
-					owners = append(owners, b.RuntimeResources())
+					owners = append(owners, backendRuntimeResources(b.RuntimeResources()))
 				}
-				d.Maintenance = append(d.Maintenance, b.MapMaintenance()...)
+				d.Maintenance = append(d.Maintenance, i.sharedRewrite.mapMaintenance()...)
 			}
 		}
 		if detailed {

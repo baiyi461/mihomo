@@ -50,25 +50,10 @@ func (s *sharedRewrite) relaySharedUDPDNS(ctx context.Context, data []byte, clie
 		s.udpWarnings.originalDestination.warn(s.inbound.logWarn, "relay hijacked shared UDP DNS: ", err)
 		return
 	}
-	s.writeHijackedUDPReply(reply, client, clientState, destination)
-}
-
-// writeHijackedUDPReply sends an answer back to the client that asked, through
-// whichever reply path its binding says to use.
-func (s *sharedRewrite) writeHijackedUDPReply(reply []byte, client netip.AddrPort, clientState *sharedUDPClientState, destination netip.AddrPort) {
 	s.lifecycleAccess.RLock()
-	clientState.activity.touch()
-	binding, loaded := clientState.redirectBinding(destination)
-	if !loaded {
-		s.lifecycleAccess.RUnlock()
-		writer := &sharedRewritePacket{shared: s, client: client, clientState: clientState}
-		if _, err := writer.WriteBack(reply, net.UDPAddrFromAddrPort(destination)); err != nil {
-			s.udpWarnings.cleanup.warn(s.inbound.logWarn, "write hijacked shared UDP DNS reply: ", err)
-		}
-		return
-	}
 	defer s.lifecycleAccess.RUnlock()
-	if err := s.listeners.writeUDP(reply, binding.packetInfo, client, binding.address); err != nil {
+	writer := sharedRewritePacket{shared: s, client: client, clientState: clientState}
+	if err := writer.writeBackLocked(reply, destination); err != nil {
 		s.udpWarnings.cleanup.warn(s.inbound.logWarn, "write hijacked shared UDP DNS reply: ", err)
 	}
 }

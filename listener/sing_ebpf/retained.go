@@ -63,7 +63,7 @@ func (i *Inbound) hasOwnedInterfaceMonitors() bool {
 }
 
 func (i *Inbound) retainsResources() bool {
-	if i.hasDataPlaneOwners() || i.processTracker != nil || i.selfBypass != nil || i.hasOwnedInterfaceMonitors() {
+	if i.hasDataPlaneOwners() || i.processTracker != nil || i.tcSelfBypass != nil || i.cgroupSelfBypass != nil || i.hasOwnedInterfaceMonitors() {
 		return true
 	}
 	if i.localRoutes != nil && !i.localRoutes.IsClosed() {

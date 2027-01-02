@@ -6,17 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
 	"syscall"
 
-	"github.com/metacubex/mihomo/common/ebpf"
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/dialer"
-	"github.com/metacubex/mihomo/log"
 
 	E "github.com/metacubex/sing/common/exceptions"
 
@@ -200,7 +197,7 @@ func (s *internalListenerSet) selectedPort() uint16 {
 // registerTCTCPListeners publishes the internal TCP listening sockets to the
 // TC backend so the kernel TC programs can steer assigned client flows into
 // them (ipv6=false = IPv4, ipv6=true = IPv6).
-func (s *internalListenerSet) registerTCTCPListeners(backend *ebpf.TCBackend) error {
+func (s *internalListenerSet) registerTCTCPListeners(backend interface{ RegisterTCPListener(bool, int) error }) error {
 	s.access.Lock()
 	defer s.access.Unlock()
 	for _, registration := range []struct {
@@ -241,37 +238,32 @@ func (s *internalListenerSet) registerTCTCPListeners(backend *ebpf.TCBackend) er
 	return nil
 }
 
-// registerTCTCPListenersOrDirect registers the internal TCP listeners with a
-// freshly prepared, not yet attached TC backend. Some kernels load the
-// SOCKMAP-based TCP programs but refuse to insert a real listening socket into
-// the SOCKMAP (EOPNOTSUPP); the backend is then rebuilt with direct TCP
-// listener lookup, which needs no registration. Ownership of backend passes to
-// this function: on error every backend it created or received is closed.
-func registerTCTCPListenersOrDirect[B io.Closer](
-	backend B,
-	register func(B) error,
-	prepareDirect func() (B, error),
-) (B, error) {
-	var zero B
-	err := register(backend)
-	if err == nil {
-		return backend, nil
+func (s *internalListenerSet) registerTCUDPListeners(backend interface{ RegisterUDPListener(bool, int) error }) error {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	for _, listener := range []*internalListener{s.udp4, s.udp6} {
+		if listener == nil {
+			continue
+		}
+		conn, ok := listener.packet.(syscall.Conn)
+		if !ok {
+			return E.New("TC eBPF UDP listener does not expose syscall.Conn")
+		}
+		raw, err := conn.SyscallConn()
+		if err != nil {
+			return err
+		}
+		var registerErr error
+		if err = raw.Control(func(fd uintptr) {
+			registerErr = backend.RegisterUDPListener(listener.ipv6, int(fd))
+		}); err != nil {
+			return err
+		}
+		if registerErr != nil {
+			return registerErr
+		}
 	}
-	if !errors.Is(err, unix.EOPNOTSUPP) {
-		return zero, E.Errors(err, backend.Close())
-	}
-	if closeErr := backend.Close(); closeErr != nil {
-		return zero, E.Errors(err, closeErr)
-	}
-	direct, directErr := prepareDirect()
-	if directErr != nil {
-		return zero, E.Errors(err, E.Cause(directErr, "prepare TC eBPF backend with direct TCP lookup"))
-	}
-	if directErr = register(direct); directErr != nil {
-		return zero, E.Errors(directErr, direct.Close())
-	}
-	log.Debugln("[EBPF] TC listener SOCKMAP rejected the TCP listener; using direct TCP listener lookup: %s", err.Error())
-	return direct, nil
+	return nil
 }
 
 func (s *internalListenerSet) udpConn(ipv6 bool) *net.UDPConn {

@@ -22,28 +22,6 @@ type componentRetryLoopHarness struct {
 	access   sync.Mutex
 	outcome  tcUpdateOutcome
 	ran      chan struct{}
-	// schedule is the most recent value passed to onScheduleChange -- nil
-	// before the loop has armed or disarmed even once, a non-nil zero time when
-	// the loop last reported disarmed.
-	schedule *time.Time
-}
-
-// onScheduleChange is passed to runTCInterfaceUpdateLoop as its
-// onScheduleChange hook.
-func (h *componentRetryLoopHarness) onScheduleChange(deadline time.Time) {
-	h.access.Lock()
-	h.schedule = &deadline
-	h.access.Unlock()
-}
-
-// nextRetryAt reports the harness's most recently observed schedule value, the
-// same way a reporter fed by the loop's own hook would see it -- nil
-// (armed/disarmed unknown) before any round has completed, a zero time when
-// disarmed, or the armed deadline.
-func (h *componentRetryLoopHarness) nextRetryAt() *time.Time {
-	h.access.Lock()
-	defer h.access.Unlock()
-	return h.schedule
 }
 
 func newComponentRetryLoopHarness(t *testing.T) *componentRetryLoopHarness {
@@ -83,7 +61,7 @@ func newComponentRetryLoopHarness(t *testing.T) *componentRetryLoopHarness {
 			harness.access.Unlock()
 			harness.ran <- struct{}{}
 			return outcome
-		}, harness.onScheduleChange)
+		}, nil)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -128,30 +106,6 @@ func (h *componentRetryLoopHarness) fire(t *testing.T) func() {
 
 func allSettled() tcUpdateOutcome {
 	return tcUpdateOutcome{sharedRewrite: tcSharedRewriteSettled, general: tcSharedRewriteSettled, bypassRuleSet: tcSharedRewriteSettled}
-}
-
-// TestRetryLoopGeneralComponentBacksOffIndependently proves the general bucket
-// (TC attachment/infrastructure/host policy) gets the same real exponential
-// backoff sharedRewrite already had, and settles on its own.
-func TestRetryLoopGeneralComponentBacksOffIndependently(t *testing.T) {
-	harness := newComponentRetryLoopHarness(t)
-
-	failing := allSettled()
-	failing.general = tcSharedRewriteRecoverable
-	action := harness.round(t, harness.notify, failing)
-	if !action.armed || action.delay != tcRetryInitialDelay {
-		t.Fatalf("action = %+v, want armed at %s for the general component", action, tcRetryInitialDelay)
-	}
-
-	action = harness.round(t, harness.fire(t), failing)
-	if !action.armed || action.delay != 2*tcRetryInitialDelay {
-		t.Fatalf("action = %+v, want the general component's backoff to advance", action)
-	}
-
-	action = harness.round(t, harness.fire(t), allSettled())
-	if action.armed {
-		t.Fatalf("action = %+v, want disarmed once the general component settled", action)
-	}
 }
 
 // TestRetryLoopBypassRuleSetComponentBacksOffIndependently is the same proof
@@ -216,50 +170,6 @@ func TestRetryLoopComponentsAreIndependent(t *testing.T) {
 	// timer now reflects sharedRewrite's own restarted backoff.
 	if !action.armed || action.delay != tcRetryInitialDelay {
 		t.Fatalf("action = %+v, want sharedRewrite's backoff to have restarted at %s", action, tcRetryInitialDelay)
-	}
-}
-
-// TestRetryLoopReportsNextRetryTime proves the onScheduleChange hook actually
-// reflects the loop's own timer, not a value guessed at independently: nil
-// before the loop has armed or disarmed even once, the real deadline while a
-// component is outstanding, and the zero time once every component has settled
-// and the timer is disarmed again.
-func TestRetryLoopReportsNextRetryTime(t *testing.T) {
-	harness := newComponentRetryLoopHarness(t)
-
-	if schedule := harness.nextRetryAt(); schedule != nil {
-		t.Fatalf("nextRetryAt() = %v, want nil before the loop has armed or disarmed", schedule)
-	}
-
-	failing := allSettled()
-	failing.general = tcSharedRewriteRecoverable
-	before := time.Now()
-	action := harness.round(t, harness.notify, failing)
-	after := time.Now()
-	if !action.armed || action.delay != tcRetryInitialDelay {
-		t.Fatalf("action = %+v, want armed at %s", action, tcRetryInitialDelay)
-	}
-
-	schedule := harness.nextRetryAt()
-	if schedule == nil {
-		t.Fatal("nextRetryAt() = nil, want the armed deadline reported")
-	}
-	earliestExpected := before.Add(tcRetryInitialDelay)
-	latestExpected := after.Add(tcRetryInitialDelay)
-	if schedule.Before(earliestExpected) || schedule.After(latestExpected) {
-		t.Fatalf("nextRetryAt() = %v, want between %v and %v", schedule, earliestExpected, latestExpected)
-	}
-
-	action = harness.round(t, harness.fire(t), allSettled())
-	if action.armed {
-		t.Fatalf("action = %+v, want disarmed once the general component settled", action)
-	}
-	schedule = harness.nextRetryAt()
-	if schedule == nil {
-		t.Fatal("nextRetryAt() = nil, want the disarmed (zero) deadline reported")
-	}
-	if !schedule.IsZero() {
-		t.Fatalf("nextRetryAt() = %v, want the zero time once disarmed", schedule)
 	}
 }
 

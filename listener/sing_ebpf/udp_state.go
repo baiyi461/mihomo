@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	commonEBPF "github.com/metacubex/mihomo/common/ebpf"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
@@ -43,12 +44,10 @@ type udpClientState struct {
 	sweep           udpSweepEntry
 	activity        udpActivity
 	access          sync.RWMutex
-	sourceMAC       net.HardwareAddr
-	socketCookie    uint64
 	bindings        map[netip.AddrPort]udpRedirectBinding
 	replyAliasCount uint16
 	closed          bool
-	cgroupDataPlane bool
+	// Only cgroup clients allocate this index.
 	cgroupOriginals map[netip.Addr]commonEBPF.OriginalDestination
 	// lAddr is the address the tunnel keys its NAT table on, built once per
 	// client instead of formatted for every packet.
@@ -56,12 +55,12 @@ type udpClientState struct {
 }
 
 type udpRedirectBinding struct {
-	returnHandle    commonEBPF.TCReturnHandle
-	retireTC        func()
-	replyAlias      bool
+	returnHandle    MEBPF.TCReturnHandle
+	retirement      *tcUDPAssignmentRetirement
 	redirectAddress netip.Addr
 	packetInfo      []byte
 	connected       bool
+	replyAlias      bool
 	// sharedPath records which role's kernel rule selected this flow. The TC
 	// data plane carries local egress and shared socket-assignment flows on one
 	// listener, and the assignment that says which is only read for the first
@@ -69,6 +68,28 @@ type udpRedirectBinding struct {
 	// it. dns-mode is configured per role, so a flow handled as the wrong one is
 	// relayed when it should have been forwarded, or the reverse.
 	sharedPath bool
+}
+
+func (binding udpRedirectBinding) releaseTC(client, destination netip.AddrPort) {
+	binding.returnHandle.Release()
+	if binding.retirement == nil {
+		return
+	}
+	retirement := binding.retirement
+	if _, err := retirement.backend.ReleaseUDPAssignmentIfMatch(client, destination, 0, retirement.assignment); err != nil {
+		retirement.inbound.udpWarnings.cleanup.warn(retirement.inbound.logWarn, "retire TC UDP assignment: ", err)
+	}
+	retirement.inbound.requestTCFlowSweep()
+}
+
+type tcUDPAssignmentReleaser interface {
+	ReleaseUDPAssignmentIfMatch(netip.AddrPort, netip.AddrPort, uint32, MEBPF.TCAssignment) (bool, error)
+}
+
+type tcUDPAssignmentRetirement struct {
+	inbound    *Inbound
+	backend    tcUDPAssignmentReleaser
+	assignment MEBPF.TCAssignment
 }
 
 func (t *udpClientTable) load(client netip.AddrPort) (*udpClientState, bool) {
@@ -93,9 +114,8 @@ func (t *udpClientTable) loadOrCreate(client netip.AddrPort) *udpClientState {
 		shard.clients = make(map[netip.AddrPort]*udpClientState)
 	}
 	state := &udpClientState{
-		bindings:        make(map[netip.AddrPort]udpRedirectBinding),
-		cgroupOriginals: make(map[netip.Addr]commonEBPF.OriginalDestination),
-		lAddr:           newUDPClientAddr(client),
+		bindings: make(map[netip.AddrPort]udpRedirectBinding),
+		lAddr:    newUDPClientAddr(client),
 	}
 	state.activity.touch()
 	shard.clients[client] = state
@@ -103,31 +123,45 @@ func (t *udpClientTable) loadOrCreate(client netip.AddrPort) *udpClientState {
 	return state
 }
 
-func (t *udpClientTable) cachedCgroupOriginal(client netip.AddrPort, redirectAddress netip.Addr) (commonEBPF.OriginalDestination, bool) {
+func (t *udpClientTable) cachedCgroupOriginal(client netip.AddrPort, redirectAddress netip.Addr) (commonEBPF.OriginalDestination, *udpClientState, bool) {
 	state, loaded := t.load(client)
 	if !loaded {
-		return commonEBPF.OriginalDestination{}, false
+		return commonEBPF.OriginalDestination{}, nil, false
 	}
 	state.access.RLock()
 	original, loaded := state.cgroupOriginals[redirectAddress]
 	state.access.RUnlock()
-	return original, loaded
+	if !loaded {
+		return commonEBPF.OriginalDestination{}, nil, false
+	}
+	return original, state, true
 }
 
-func (t *udpClientTable) setCgroupBinding(client netip.AddrPort, original commonEBPF.OriginalDestination, redirectAddress netip.Addr) {
+func (t *udpClientTable) setCgroupBindingState(client netip.AddrPort, original commonEBPF.OriginalDestination, redirectAddress netip.Addr) *udpClientState {
 	state := t.loadOrCreate(client)
 	state.access.Lock()
+	previous := state.bindings[original.Destination]
+	if previous.replyAlias && state.replyAliasCount > 0 {
+		state.replyAliasCount--
+	}
+	if state.cgroupOriginals == nil {
+		state.cgroupOriginals = make(map[netip.Addr]commonEBPF.OriginalDestination)
+	}
 	state.cgroupOriginals[redirectAddress] = original
-	state.socketCookie = original.SocketCookie
-	state.cgroupDataPlane = true
 	state.bindings[original.Destination] = udpRedirectBinding{
 		redirectAddress: redirectAddress,
 		packetInfo:      sourcePacketInfo(redirectAddress),
 		connected:       original.ConnectedUDP,
 	}
 	state.access.Unlock()
+	previous.releaseTC(client, original.Destination)
+	return state
 }
 
+// setCgroupReplyBinding installs a reply alias only when destination has no
+// binding yet. Returning false when one is already present lets a concurrent
+// writer drop its freshly reserved redirect and reuse the installed binding
+// instead of overwriting it (and leaking the redirect it replaced).
 func (t *udpClientTable) setCgroupReplyBinding(client netip.AddrPort, expected *udpClientState, destination netip.AddrPort, redirectAddress netip.Addr) bool {
 	shard := t.clientShard(client)
 	shard.access.RLock()
@@ -137,11 +171,19 @@ func (t *udpClientTable) setCgroupReplyBinding(client netip.AddrPort, expected *
 	}
 	expected.access.Lock()
 	defer expected.access.Unlock()
-	if expected.closed || expected.replyAliasCount >= udpReplyAliasLimit {
+	if expected.closed {
 		return false
 	}
+	if _, loaded := expected.bindings[destination]; loaded {
+		return false
+	}
+	if expected.replyAliasCount >= udpReplyAliasLimit {
+		return false
+	}
+	if expected.cgroupOriginals == nil {
+		expected.cgroupOriginals = make(map[netip.Addr]commonEBPF.OriginalDestination)
+	}
 	expected.cgroupOriginals[redirectAddress] = commonEBPF.OriginalDestination{Destination: destination}
-	expected.cgroupDataPlane = true
 	expected.bindings[destination] = udpRedirectBinding{
 		replyAlias:      true,
 		redirectAddress: redirectAddress,
@@ -155,68 +197,56 @@ func (t *udpClientTable) clientShard(client netip.AddrPort) *udpClientShard[udpC
 	return &t.clientShards[shardIndexForAddrPort(client, udpClientShardCount)]
 }
 
-func (t *udpClientTable) setDirectBinding(
+func (t *udpClientTable) setDirectBindingState(
 	client netip.AddrPort,
 	destination netip.AddrPort,
-	sourceMAC net.HardwareAddr,
-	socketCookie uint64,
 	sharedPath bool,
-	retireTC func(),
-	handles ...commonEBPF.TCReturnHandle,
-) {
+	retirement *tcUDPAssignmentRetirement,
+	handle MEBPF.TCReturnHandle,
+) *udpClientState {
 	state := t.loadOrCreate(client)
 	state.access.Lock()
-
-	if len(sourceMAC) > 0 {
-		state.sourceMAC = append(state.sourceMAC[:0], sourceMAC...)
-	}
-	state.socketCookie = socketCookie
 	previous := state.bindings[destination]
-	binding := udpRedirectBinding{sharedPath: sharedPath, retireTC: retireTC}
-	if len(handles) > 0 {
-		binding.returnHandle = handles[0]
+	if previous.replyAlias && state.replyAliasCount > 0 {
+		state.replyAliasCount--
 	}
-	state.bindings[destination] = binding
+	state.bindings[destination] = udpRedirectBinding{
+		sharedPath:   sharedPath,
+		returnHandle: handle,
+		retirement:   retirement,
+	}
 	state.access.Unlock()
-	if previous.retireTC != nil {
-		previous.retireTC()
-	}
+	previous.releaseTC(client, destination)
+	return state
 }
 
+// setDirectReplyBinding takes ownership of handle on success, even when it
+// reuses an existing binding and releases the unused handle immediately.
 func (t *udpClientTable) setDirectReplyBinding(
 	client netip.AddrPort,
 	expected *udpClientState,
 	destination netip.AddrPort,
-	handles ...commonEBPF.TCReturnHandle,
+	handle MEBPF.TCReturnHandle,
 ) bool {
 	shard := t.clientShard(client)
 	shard.access.RLock()
-	defer shard.access.RUnlock()
 	if shard.clients[client] != expected {
+		shard.access.RUnlock()
 		return false
 	}
 	expected.access.Lock()
-	defer expected.access.Unlock()
-	if expected.closed {
-		return false
+	_, loaded := expected.bindings[destination]
+	accepted := !expected.closed && (loaded || expected.replyAliasCount < udpReplyAliasLimit)
+	if accepted && !loaded {
+		expected.bindings[destination] = udpRedirectBinding{replyAlias: true, returnHandle: handle}
+		expected.replyAliasCount++
 	}
-	if _, loaded := expected.bindings[destination]; loaded {
-		if len(handles) > 0 {
-			handles[0].Release()
-		}
-		return true
+	expected.access.Unlock()
+	shard.access.RUnlock()
+	if accepted && loaded {
+		handle.Release()
 	}
-	if expected.replyAliasCount >= udpReplyAliasLimit {
-		return false
-	}
-	binding := udpRedirectBinding{replyAlias: true}
-	if len(handles) > 0 {
-		binding.returnHandle = handles[0]
-		binding.retireTC = handles[0].Release
-	}
-	expected.bindings[destination] = binding
-	expected.replyAliasCount++
-	return true
+	return accepted
 }
 
 func (t *udpClientTable) delete(client netip.AddrPort, expected *udpClientState) []netip.Addr {
@@ -229,25 +259,19 @@ func (t *udpClientTable) delete(client netip.AddrPort, expected *udpClientState)
 	delete(shard.clients, client)
 	shard.sweep.remove(&expected.sweep)
 	expected.access.Lock()
-	redirects := make([]netip.Addr, 0, len(expected.cgroupOriginals))
-	for address := range expected.cgroupOriginals {
-		redirects = append(redirects, address)
-	}
 	expected.closed = true
-	var retire []func()
-	for _, binding := range expected.bindings {
-		if binding.retireTC != nil {
-			retire = append(retire, binding.retireTC)
-		}
-	}
-	clear(expected.bindings)
-	clear(expected.cgroupOriginals)
-	expected.cgroupDataPlane = false
+	// Detach both indexes so their contents can be processed outside the locks.
+	bindings, originals := expected.bindings, expected.cgroupOriginals
+	expected.bindings, expected.cgroupOriginals = nil, nil
 	expected.replyAliasCount = 0
 	expected.access.Unlock()
 	shard.access.Unlock()
-	for _, release := range retire {
-		release()
+	for destination, binding := range bindings {
+		binding.releaseTC(client, destination)
+	}
+	redirects := make([]netip.Addr, 0, len(originals))
+	for address := range originals {
+		redirects = append(redirects, address)
 	}
 	return redirects
 }
@@ -357,14 +381,21 @@ func (p *udpReplySocketPool) lease(
 // nothing depends on which shard a key lands in, as long as every lookup and
 // insert goes through here.
 func shardIndexForAddrPort(addrPort netip.AddrPort, shardCount int) int {
-	address := addrPort.Addr().As16()
+	address := addrPort.Addr()
 	hash := uint32(addrPort.Port()) * 0x9e3779b1
-	for offset := 0; offset < len(address); offset += 4 {
-		hash ^= uint32(address[offset])<<24 |
-			uint32(address[offset+1])<<16 |
-			uint32(address[offset+2])<<8 |
-			uint32(address[offset+3])
+	if address.Is4() {
+		a := address.As4()
+		hash ^= uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3])
 		hash *= 0x85ebca6b
+	} else {
+		a := address.As16()
+		for offset := 0; offset < len(a); offset += 4 {
+			hash ^= uint32(a[offset])<<24 |
+				uint32(a[offset+1])<<16 |
+				uint32(a[offset+2])<<8 |
+				uint32(a[offset+3])
+			hash *= 0x85ebca6b
+		}
 	}
 	hash ^= hash >> 16
 	return int(hash & uint32(shardCount-1))
@@ -534,18 +565,6 @@ func (s *udpClientState) hasAddressFamily(ipv4 bool) bool {
 	return false
 }
 
-func (s *udpClientState) sourceMACAddress() net.HardwareAddr {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return append(net.HardwareAddr(nil), s.sourceMAC...)
-}
-
-func (s *udpClientState) processSocketCookie() uint64 {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.socketCookie
-}
-
 // newUDPClientAddr builds the address the tunnel keys its NAT table on. Both
 // client tables go through it, so the local and shared data planes can never
 // end up keying NAT differently for the same client.
@@ -558,24 +577,26 @@ func newUDPClientAddr(client netip.AddrPort) net.Addr {
 // net.UDPAddr per packet was pure overhead on the read loop.
 func (s *udpClientState) localAddr() net.Addr { return s.lAddr }
 
-// hasDirectBinding reports whether a TC client already has a validated
-// binding for destination, so the per-flow assignment lookup can be skipped
-// for the packets that follow the first one. Reply aliases do not count: they
-// were installed for a remote that answered, not for a flow the kernel
-// assigned.
-// hasDirectBinding also reports which role selected the flow, so the caller can
+// directBinding reports whether a TC client already has a validated binding
+// for destination, so the per-flow assignment lookup can be skipped for the
+// packets that follow the first one. Reply aliases do not count: they were
+// installed for a remote that answered, not for a flow the kernel assigned.
+// directBinding also reports which role selected the flow, so the caller can
 // apply that role's dns-mode without re-reading the assignment per packet.
-func (t *udpClientTable) hasDirectBinding(client netip.AddrPort, destination netip.AddrPort) (bool, bool) {
+func (t *udpClientTable) directBinding(client netip.AddrPort, destination netip.AddrPort) (*udpClientState, bool, bool) {
 	state, loaded := t.load(client)
 	if !loaded {
-		return false, false
+		return nil, false, false
 	}
 	state.access.RLock()
 	binding, loaded := state.bindings[destination]
-	ready := loaded && !binding.replyAlias && !state.closed && !state.cgroupDataPlane
+	ready := loaded && !binding.replyAlias && !state.closed && state.cgroupOriginals == nil
 	sharedPath := ready && binding.sharedPath
 	state.access.RUnlock()
-	return ready, sharedPath
+	if !ready {
+		return nil, false, false
+	}
+	return state, true, sharedPath
 }
 
 // replyBinding reads the reply binding and the data plane of the client in one
@@ -583,12 +604,12 @@ func (t *udpClientTable) hasDirectBinding(client netip.AddrPort, destination net
 func (s *udpClientState) replyBinding(destination netip.AddrPort) (udpRedirectBinding, bool, bool) {
 	s.access.RLock()
 	binding, loaded := s.bindings[destination]
-	cgroupDataPlane := s.cgroupDataPlane
+	cgroupDataPlane := s.cgroupOriginals != nil
 	s.access.RUnlock()
 	return binding, loaded, cgroupDataPlane
 }
 
-func (s *udpClientState) returnRoute(ipv4 bool) commonEBPF.TCReturnHandle {
+func (s *udpClientState) returnRoute(ipv4 bool) MEBPF.TCReturnHandle {
 	s.access.RLock()
 	defer s.access.RUnlock()
 	for address, binding := range s.bindings {
@@ -596,5 +617,5 @@ func (s *udpClientState) returnRoute(ipv4 bool) commonEBPF.TCReturnHandle {
 			return binding.returnHandle
 		}
 	}
-	return commonEBPF.TCReturnHandle{}
+	return MEBPF.TCReturnHandle{}
 }

@@ -199,7 +199,7 @@ func (i *Inbound) RefreshRulePolicy(ruleMode bool) error {
 	i.staticBypassCIDR = next
 	i.staticBypassRuleSetTags = nextRuleSetTags
 	i.staticBypassPorts = nextPorts
-	if err := i.compilePolicyLocked(); err != nil {
+	if err := i.validatePolicyLocked(); err != nil {
 		i.staticBypassCIDR = previousCIDR
 		i.staticBypassRuleSetTags = previousRuleSetTags
 		i.staticBypassPorts = previousPorts

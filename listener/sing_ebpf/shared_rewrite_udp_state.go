@@ -6,30 +6,24 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 )
 
 type sharedUDPClientTable struct {
-	clientShards       [sharedUDPClientShardCount]udpClientShard[sharedUDPClientState]
-	redirectAccess     sync.Mutex
-	redirectReferences map[sharedUDPRedirectReference]uint32
+	clientShards [sharedUDPClientShardCount]udpClientShard[sharedUDPClientState]
 }
 
 const sharedUDPClientShardCount = 16
 
 type sharedUDPClientState struct {
-	sweep                udpSweepEntry
-	activity             udpActivity
-	access               sync.RWMutex
-	connectedBinding     atomic.Pointer[sharedUDPRedirectBinding]
-	connected            bool
-	connectedDestination netip.AddrPort
-	sourceMAC            net.HardwareAddr
-	bindings             map[netip.AddrPort]sharedUDPRedirectBinding
-	originals            map[netip.Addr]sharedUDPOriginalDestination
-	replyAliasCount      uint16
+	sweep           udpSweepEntry
+	activity        udpActivity
+	access          sync.RWMutex
+	sourceMAC       net.HardwareAddr
+	bindings        map[netip.AddrPort]sharedUDPRedirectBinding
+	originals       map[netip.Addr]netip.AddrPort
+	replyAliasCount uint16
 	// lAddr is the address the tunnel keys its NAT table on, built once per
 	// client instead of formatted for every packet.
 	lAddr net.Addr
@@ -38,25 +32,7 @@ type sharedUDPClientState struct {
 type sharedUDPRedirectBinding struct {
 	address    netip.Addr
 	packetInfo []byte
-	connected  bool
-	reference  sharedUDPRedirectReference
-	sharedFlow *ECommon.SharedNetworkFlowHandle
-	replyAlias bool
-}
-
-type sharedUDPRedirectReference struct {
-	client  netip.AddrPort
-	address netip.Addr
-}
-
-type sharedUDPRedirectRelease struct {
-	reference  sharedUDPRedirectReference
-	sharedFlow *ECommon.SharedNetworkFlowHandle
-}
-
-type sharedUDPOriginalDestination struct {
-	original   ECommon.OriginalDestination
-	sharedFlow *ECommon.SharedNetworkFlowHandle
+	sharedFlow *MEBPF.SharedPacketRewriteFlowHandle
 	replyAlias bool
 }
 
@@ -68,11 +44,6 @@ func (t *sharedUDPClientTable) load(client netip.AddrPort) (*sharedUDPClientStat
 	clientState, loaded := shard.clients[client]
 	shard.access.RUnlock()
 	return clientState, loaded
-}
-
-func (t *sharedUDPClientTable) current(client netip.AddrPort, expectedState *sharedUDPClientState) bool {
-	clientState, loaded := t.load(client)
-	return loaded && clientState == expectedState
 }
 
 func (t *sharedUDPClientTable) loadOrCreate(client netip.AddrPort) *sharedUDPClientState {
@@ -96,7 +67,7 @@ func sharedLoadOrCreateLocked(s *udpClientShard[sharedUDPClientState], client ne
 	}
 	clientState := &sharedUDPClientState{
 		bindings:  make(map[netip.AddrPort]sharedUDPRedirectBinding),
-		originals: make(map[netip.Addr]sharedUDPOriginalDestination),
+		originals: make(map[netip.Addr]netip.AddrPort),
 		lAddr:     newUDPClientAddr(client),
 	}
 	clientState.activity.touch()
@@ -113,311 +84,100 @@ func (t *sharedUDPClientTable) clientShard(client netip.AddrPort) *udpClientShar
 	return &t.clientShards[shardIndexForAddrPort(client, sharedUDPClientShardCount)]
 }
 
-func (t *sharedUDPClientTable) cachedOriginal(client netip.AddrPort, redirectAddress netip.Addr) (sharedUDPOriginalDestination, bool) {
-	original, _, loaded := t.cachedPacketState(client, redirectAddress)
-	return original, loaded
-}
-
-func (t *sharedUDPClientTable) cachedPacketState(
-	client netip.AddrPort,
-	redirectAddress netip.Addr,
-) (sharedUDPOriginalDestination, bool, bool) {
-	clientState, loaded := t.load(client)
-	if !loaded {
-		return sharedUDPOriginalDestination{}, false, false
+// cachedPacketState returns the destination and its owning client in one shard lookup.
+func (t *sharedUDPClientTable) cachedPacketState(client netip.AddrPort, token netip.Addr) (netip.AddrPort, *sharedUDPClientState) {
+	state, ok := t.load(client)
+	if !ok {
+		return netip.AddrPort{}, nil
 	}
-	clientState.access.RLock()
-	original, loaded := clientState.originals[redirectAddress]
-	if !loaded {
-		clientState.access.RUnlock()
-		return sharedUDPOriginalDestination{}, false, false
-	}
-	binding, bindingLoaded := clientState.bindings[original.original.Destination]
-	bindingReady := bindingLoaded &&
-		binding.address == redirectAddress &&
-		binding.connected == original.original.ConnectedUDP
-	clientState.access.RUnlock()
-	return original, bindingReady, true
+	state.access.RLock()
+	destination := state.originals[token]
+	state.access.RUnlock()
+	return destination, state
 }
 
-func (t *sharedUDPClientTable) setBinding(
-	client netip.AddrPort,
-	destination netip.AddrPort,
-	redirectAddress netip.Addr,
-	connected bool,
-) []netip.Addr {
-	releases, _ := t.setBindingState(
-		client,
-		redirectAddress,
-		sharedUDPRedirectReference{address: redirectAddress},
-		sharedUDPOriginalDestination{
-			original: ECommon.OriginalDestination{
-				Destination:  destination,
-				ConnectedUDP: connected,
-			},
-		},
-	)
-	addresses := make([]netip.Addr, 0, len(releases))
-	for _, release := range releases {
-		addresses = append(addresses, release.reference.address)
-	}
-	return addresses
+func (t *sharedUDPClientTable) setSharedBinding(client netip.AddrPort, original MEBPF.OriginalDestination, token netip.Addr, flow *MEBPF.SharedPacketRewriteFlowHandle) (*sharedUDPClientState, *MEBPF.SharedPacketRewriteFlowHandle) {
+	state := t.loadOrCreate(client)
+	return state, state.installBinding(original, token, flow, false)
 }
 
-func (t *sharedUDPClientTable) setSharedBinding(
-	client netip.AddrPort,
-	original ECommon.OriginalDestination,
-	redirectAddress netip.Addr,
-	flow *ECommon.SharedNetworkFlowHandle,
-) ([]sharedUDPRedirectRelease, bool) {
-	return t.setBindingState(
-		client,
-		redirectAddress,
-		sharedUDPRedirectReference{client: client, address: redirectAddress},
-		sharedUDPOriginalDestination{
-			original:   original,
-			sharedFlow: flow,
-		},
-	)
-}
-
-func (t *sharedUDPClientTable) setReplyBinding(
-	client netip.AddrPort,
-	expectedState *sharedUDPClientState,
-	destination netip.AddrPort,
-	redirectAddress netip.Addr,
-) ([]netip.Addr, bool) {
-	releases, installed := t.setExistingBindingState(
-		client,
-		expectedState,
-		redirectAddress,
-		sharedUDPRedirectReference{address: redirectAddress},
-		sharedUDPOriginalDestination{
-			original:   ECommon.OriginalDestination{Destination: destination},
-			replyAlias: true,
-		},
-	)
-	addresses := make([]netip.Addr, 0, len(releases))
-	for _, release := range releases {
-		addresses = append(addresses, release.reference.address)
-	}
-	return addresses, installed
-}
-
-func (t *sharedUDPClientTable) setSharedReplyBinding(
-	client netip.AddrPort,
-	expectedState *sharedUDPClientState,
-	original ECommon.OriginalDestination,
-	redirectAddress netip.Addr,
-	flow *ECommon.SharedNetworkFlowHandle,
-) ([]sharedUDPRedirectRelease, bool) {
-	return t.setExistingBindingState(
-		client,
-		expectedState,
-		redirectAddress,
-		sharedUDPRedirectReference{client: client, address: redirectAddress},
-		sharedUDPOriginalDestination{original: original, sharedFlow: flow, replyAlias: true},
-	)
-}
-
-func (t *sharedUDPClientTable) setExistingBindingState(
-	client netip.AddrPort,
-	expectedState *sharedUDPClientState,
-	redirectAddress netip.Addr,
-	reference sharedUDPRedirectReference,
-	original sharedUDPOriginalDestination,
-) ([]sharedUDPRedirectRelease, bool) {
+func (t *sharedUDPClientTable) setSharedReplyBinding(client netip.AddrPort, state *sharedUDPClientState, original MEBPF.OriginalDestination, token netip.Addr, flow *MEBPF.SharedPacketRewriteFlowHandle) *MEBPF.SharedPacketRewriteFlowHandle {
 	shard := t.clientShard(client)
 	shard.access.RLock()
 	defer shard.access.RUnlock()
-	if shard.clients[client] != expectedState {
-		return nil, false
+	if shard.clients[client] != state {
+		return flow
 	}
-	return t.setClientBinding(expectedState, redirectAddress, reference, original)
+	return state.installBinding(original, token, flow, true)
 }
 
-func (t *sharedUDPClientTable) setBindingState(
-	client netip.AddrPort,
-	redirectAddress netip.Addr,
-	reference sharedUDPRedirectReference,
-	original sharedUDPOriginalDestination,
-) ([]sharedUDPRedirectRelease, bool) {
-	shard := t.clientShard(client)
-	shard.access.RLock()
-	clientState, loaded := shard.clients[client]
-	if loaded {
-		released, installed := t.setClientBinding(clientState, redirectAddress, reference, original)
-		shard.access.RUnlock()
-		return released, installed
+// installBinding takes ownership of one acquired handle or returns it for
+// release. A replacement returns the displaced handle. The backend already
+// counts references by generation, so no token-address refcount is needed here.
+func (s *sharedUDPClientState) installBinding(original MEBPF.OriginalDestination, token netip.Addr, flow *MEBPF.SharedPacketRewriteFlowHandle, alias bool) *MEBPF.SharedPacketRewriteFlowHandle {
+	s.access.Lock()
+	defer s.access.Unlock()
+	destination := original.Destination
+	current, exists := s.bindings[destination]
+	if (exists && (alias || (current.address == token && !current.replyAlias))) || (alias && s.replyAliasCount >= sharedUDPReplyAliasLimit) {
+		return flow
 	}
-	shard.access.RUnlock()
-
-	shard.access.Lock()
-	clientState = sharedLoadOrCreateLocked(shard, client)
-	released, installed := t.setClientBinding(clientState, redirectAddress, reference, original)
-	shard.access.Unlock()
-	return released, installed
-}
-
-func (t *sharedUDPClientTable) setClientBinding(
-	clientState *sharedUDPClientState,
-	redirectAddress netip.Addr,
-	reference sharedUDPRedirectReference,
-	original sharedUDPOriginalDestination,
-) ([]sharedUDPRedirectRelease, bool) {
-	destination := original.original.Destination
-	connected := original.original.ConnectedUDP
-	clientState.access.RLock()
-	current, loaded := clientState.bindings[destination]
-	clientState.access.RUnlock()
-	if loaded && current.address == redirectAddress && current.connected == connected &&
-		current.replyAlias == original.replyAlias {
-		return nil, false
-	}
-
-	clientState.access.Lock()
-	defer clientState.access.Unlock()
-	current, loaded = clientState.bindings[destination]
-	if loaded && current.address == redirectAddress && current.connected == connected &&
-		current.replyAlias == original.replyAlias {
-		return nil, false
-	}
-	if original.replyAlias && (!loaded || !current.replyAlias) && clientState.replyAliasCount >= sharedUDPReplyAliasLimit {
-		return nil, false
-	}
-	clientState.originals[redirectAddress] = original
-	if len(original.original.SourceMAC) != 0 {
-		clientState.sourceMAC = append(clientState.sourceMAC[:0], original.original.SourceMAC...)
-	}
-	binding := sharedUDPRedirectBinding{
-		address:    redirectAddress,
-		packetInfo: sourcePacketInfo(redirectAddress),
-		connected:  connected,
-		reference:  reference,
-		sharedFlow: original.sharedFlow,
-		replyAlias: original.replyAlias,
-	}
-	clientState.bindings[destination] = binding
-	if original.replyAlias && (!loaded || !current.replyAlias) {
-		clientState.replyAliasCount++
-	} else if !original.replyAlias && loaded && current.replyAlias {
-		clientState.replyAliasCount--
-	}
-	if clientState.connected && clientState.connectedDestination == destination {
-		connectedBinding := binding
-		clientState.connectedBinding.Store(&connectedBinding)
-	}
-	if loaded && current.address != redirectAddress {
-		clientState.deleteUnusedOriginalLocked(current.address)
-	}
-
-	t.redirectAccess.Lock()
-	defer t.redirectAccess.Unlock()
-	if !connected {
-		t.retainRedirectLocked(reference)
-	}
-	if loaded && !current.connected && t.releaseRedirectLocked(current.reference) {
-		return []sharedUDPRedirectRelease{{
-			reference:  current.reference,
-			sharedFlow: current.sharedFlow,
-		}}, true
-	}
-	return nil, true
-}
-
-func (s *sharedUDPClientState) deleteUnusedOriginalLocked(address netip.Addr) {
-	for _, binding := range s.bindings {
-		if binding.address == address {
-			return
+	if exists {
+		delete(s.originals, current.address)
+		if current.replyAlias {
+			s.replyAliasCount--
 		}
 	}
-	delete(s.originals, address)
-}
-
-func (t *sharedUDPClientTable) delete(client netip.AddrPort, expectedState *sharedUDPClientState) []netip.Addr {
-	releases := t.deleteClient(client, expectedState)
-	addresses := make([]netip.Addr, 0, len(releases))
-	for _, release := range releases {
-		addresses = append(addresses, release.reference.address)
+	if alias {
+		s.replyAliasCount++
 	}
-	return addresses
+	s.originals[token] = destination
+	if len(original.SourceMAC) != 0 {
+		s.sourceMAC = append(s.sourceMAC[:0], original.SourceMAC...)
+	}
+	s.bindings[destination] = sharedUDPRedirectBinding{
+		address: token, packetInfo: sourcePacketInfo(token), sharedFlow: flow, replyAlias: alias,
+	}
+	return current.sharedFlow
 }
 
-func (t *sharedUDPClientTable) deleteShared(client netip.AddrPort, expectedState *sharedUDPClientState) []sharedUDPRedirectRelease {
-	return t.deleteClient(client, expectedState)
-}
-
-func (t *sharedUDPClientTable) deleteClient(client netip.AddrPort, expectedState *sharedUDPClientState) []sharedUDPRedirectRelease {
+func (t *sharedUDPClientTable) deleteShared(client netip.AddrPort, state *sharedUDPClientState) []*MEBPF.SharedPacketRewriteFlowHandle {
 	shard := t.clientShard(client)
 	shard.access.Lock()
 	defer shard.access.Unlock()
-	if shard.clients[client] != expectedState {
+	if shard.clients[client] != state {
 		return nil
 	}
 	delete(shard.clients, client)
-	shard.sweep.remove(&expectedState.sweep)
+	shard.sweep.remove(&state.sweep)
 
-	expectedState.access.Lock()
-	defer expectedState.access.Unlock()
-	t.redirectAccess.Lock()
-	defer t.redirectAccess.Unlock()
-	var released []sharedUDPRedirectRelease
-	for _, binding := range expectedState.bindings {
-		if !binding.connected && t.releaseRedirectLocked(binding.reference) {
-			released = append(released, sharedUDPRedirectRelease{
-				reference:  binding.reference,
-				sharedFlow: binding.sharedFlow,
-			})
-		}
+	state.access.Lock()
+	defer state.access.Unlock()
+	released := make([]*MEBPF.SharedPacketRewriteFlowHandle, 0, len(state.bindings))
+	for _, binding := range state.bindings {
+		released = append(released, binding.sharedFlow)
 	}
-	clear(expectedState.bindings)
-	clear(expectedState.originals)
-	expectedState.replyAliasCount = 0
-	expectedState.connectedBinding.Store(nil)
+	clear(state.bindings)
+	clear(state.originals)
+	state.replyAliasCount = 0
 	return released
 }
 
-func (t *sharedUDPClientTable) retainRedirectLocked(reference sharedUDPRedirectReference) {
-	if t.redirectReferences == nil {
-		t.redirectReferences = make(map[sharedUDPRedirectReference]uint32)
-	}
-	t.redirectReferences[reference]++
-}
-
-func (t *sharedUDPClientTable) releaseRedirectLocked(reference sharedUDPRedirectReference) bool {
-	references := t.redirectReferences[reference]
-	if references > 1 {
-		t.redirectReferences[reference] = references - 1
-		return false
-	}
-	if references == 1 {
-		delete(t.redirectReferences, reference)
-		return true
-	}
-	return false
-}
-
 func (s *sharedUDPClientState) redirectBinding(destination netip.AddrPort) (sharedUDPRedirectBinding, bool) {
-	if binding := s.connectedBinding.Load(); binding != nil {
-		return *binding, true
-	}
 	s.access.RLock()
-	if s.connected {
-		destination = s.connectedDestination
-	}
 	binding, loaded := s.bindings[destination]
 	s.access.RUnlock()
 	return binding, loaded
 }
 
-func (s *sharedUDPClientState) replyTemplate(destination netip.AddrPort, shared bool) (sharedUDPRedirectBinding, bool) {
+func (s *sharedUDPClientState) replyTemplate(destination netip.AddrPort) (sharedUDPRedirectBinding, bool) {
 	s.access.RLock()
 	defer s.access.RUnlock()
 	if s.replyAliasCount >= sharedUDPReplyAliasLimit {
 		return sharedUDPRedirectBinding{}, false
 	}
 	for _, binding := range s.bindings {
-		if binding.address.Is4() == destination.Addr().Is4() && (!shared || binding.sharedFlow != nil) {
+		if binding.address.Is4() == destination.Addr().Is4() && binding.sharedFlow != nil {
 			return binding, true
 		}
 	}
@@ -428,29 +188,4 @@ func (s *sharedUDPClientState) sourceMACAddress() net.HardwareAddr {
 	s.access.RLock()
 	defer s.access.RUnlock()
 	return append(net.HardwareAddr(nil), s.sourceMAC...)
-}
-
-func (s *sharedUDPClientState) setConnected(connected bool, destination netip.AddrPort) {
-	s.access.Lock()
-	s.connected = connected
-	if connected {
-		s.connectedDestination = destination
-		if binding, loaded := s.bindings[destination]; loaded {
-			connectedBinding := binding
-			s.connectedBinding.Store(&connectedBinding)
-		} else {
-			s.connectedBinding.Store(nil)
-		}
-	} else {
-		s.connectedDestination = netip.AddrPort{}
-		s.connectedBinding.Store(nil)
-	}
-	s.access.Unlock()
-}
-
-func (s *sharedUDPClientState) isConnected() bool {
-	s.access.RLock()
-	connected := s.connected
-	s.access.RUnlock()
-	return connected
 }

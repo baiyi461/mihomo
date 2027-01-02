@@ -49,12 +49,11 @@ func applyReversibleSteps(steps []reversibleStep) error {
 }
 
 func applyReversibleStepsTracked(steps []reversibleStep) (error, bool) {
-	var applied []reversibleStep
-	for _, step := range steps {
+	for index, step := range steps {
 		if err := step.apply(); err != nil {
 			err = E.Cause(err, "apply ", step.name)
 			rollbackFailed := false
-			for _, undo := range slices.Backward(applied) {
+			for _, undo := range slices.Backward(steps[:index]) {
 				if undoErr := undo.revert(); undoErr != nil {
 					rollbackFailed = true
 					err = E.Errors(err, E.Cause(undoErr, "restore ", undo.name))
@@ -62,7 +61,6 @@ func applyReversibleStepsTracked(steps []reversibleStep) (error, bool) {
 			}
 			return err, rollbackFailed
 		}
-		applied = append(applied, step)
 	}
 	return nil, false
 }

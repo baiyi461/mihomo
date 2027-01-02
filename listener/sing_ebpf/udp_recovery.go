@@ -14,7 +14,7 @@ func (i *Inbound) startUDPRecoveryCleanup() {
 		return
 	}
 	d := backend.UDPStateDiagnostics()
-	log.Infoln("[EBPF] UDP recovery: index=%s, cleanup=%s, userspace=%s, fallback=%s", d.RecoveryMode, d.CleanupMode, d.UserspaceCleanupMode, d.FallbackReason)
+	log.Infoln("[EBPF] UDP recovery: index=%s, cleanup=%s, userspace=%s, fallback=%s", d.RecoveryMode, d.CleanupMode, d.UserspaceCleanupMode, d.ReleaseFallbackReason)
 	if d.UserspaceCleanupMode != "ringbuf" {
 		return
 	}

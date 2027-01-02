@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
 )
 
@@ -120,16 +121,16 @@ func (t *udpClientTable) expireBatch(cutoff int64, all bool, progress *udpSweepP
 		t.delete)
 }
 
-func (t *sharedUDPClientTable) expire(cutoff int64, all bool) []sharedUDPRedirectRelease {
+func (t *sharedUDPClientTable) expire(cutoff int64, all bool) []*MEBPF.SharedPacketRewriteFlowHandle {
 	progress := t.sweepProgress(all)
-	var releases []sharedUDPRedirectRelease
+	var releases []*MEBPF.SharedPacketRewriteFlowHandle
 	for progress.more() {
 		releases = append(releases, t.expireBatch(cutoff, all, &progress)...)
 	}
 	return releases
 }
 
-func (t *sharedUDPClientTable) expireBatch(cutoff int64, all bool, progress *udpSweepProgress) []sharedUDPRedirectRelease {
+func (t *sharedUDPClientTable) expireBatch(cutoff int64, all bool, progress *udpSweepProgress) []*MEBPF.SharedPacketRewriteFlowHandle {
 	idx, count := progress.nextBatch()
 	if count == 0 {
 		return nil
@@ -160,15 +161,15 @@ func (i *Inbound) startUDPJanitor() {
 			// While a pass is scheduled the timer paces reclaiming, not releases.
 			var reclaimWake <-chan struct{}
 			if reclaimTimer == nil {
-				reclaimWake = i.tcBackend().ReturnReclaimWake()
+				reclaimWake = i.tcFlowWake
 			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-reclaimWake:
-				reclaimTimer = i.reclaimTCReturnRoutes()
+				reclaimTimer = i.sweepReleasedTCFlows()
 			case <-reclaimTimer:
-				reclaimTimer = i.reclaimTCReturnRoutes()
+				reclaimTimer = i.sweepReleasedTCFlows()
 			case <-timer.C:
 				// Re-read every round: udp-timeout can be changed by a config
 				// reload without the inbound being rebuilt, and a sweep pacing
@@ -185,22 +186,17 @@ func (i *Inbound) startUDPJanitor() {
 	}()
 }
 
-// reclaimTCReturnRoutes frees the return routes of closed flows and returns a
-// timer for the next pass if one is needed before the regular sweep.
-func (i *Inbound) reclaimTCReturnRoutes() <-chan time.Time {
-	backend := i.tcBackend()
-	if backend == nil {
+// Releases wake a bounded sweep without waiting for the watchdog. The backend
+// reports when assignments and return routes leave their release grace period.
+func (i *Inbound) sweepReleasedTCFlows() <-chan time.Time {
+	result, err := i.sweepTCFlows()
+	if err != nil || (result.Complete && result.ReleasedPending == 0) {
 		return nil
 	}
-	_, pending, err := backend.ReclaimReturnRoutes()
-	if err != nil {
-		i.udpWarnings.cleanup.warn(i.logWarn, "reclaim TC eBPF return routes: ", err)
-		return nil
+	if !result.Complete {
+		return time.After(time.Second)
 	}
-	if !pending {
-		return nil
-	}
-	return time.After(time.Second)
+	return time.After(max(100*time.Millisecond, result.ReleasedDue))
 }
 
 func (i *Inbound) stopUDPJanitor() {
@@ -259,22 +255,15 @@ func (i *Inbound) expireUDP(cutoff int64, round *udpSweepRound) bool {
 		progress.limit = roundLimit
 	}
 	recoveryPending := false
-	if backend := i.cgroupBackendInstance(); backend != nil {
-		complete, err := backend.SweepUDPRecovery(udpIdleSweepBudget)
+	if backend := i.cgroupBackendInstance(); backend != nil && i.enableUDP {
+		complete, err := backend.sweepUDPRecovery(i.udpTimeoutValue(), udpIdleSweepBudget)
 		if err != nil {
 			i.udpWarnings.cleanup.warn(i.logWarn, "sweep eBPF UDP recovery: ", err)
 		}
 		recoveryPending = err == nil && !complete
 	}
-	if backend := i.tcBackend(); backend != nil {
-		result, err := backend.SweepAssignments(i.udpTimeoutValue(), udpIdleSweepBudget)
-		if err != nil {
-			i.udpWarnings.cleanup.warn(i.logWarn, "sweep TC eBPF ", result.FailureMap, ": ", err)
-		} else {
-			recoveryPending = recoveryPending || !result.Complete
-		}
-		// Under pressure the janitor is woken for this separately.
-		_ = i.reclaimTCReturnRoutes()
+	if result, err := i.sweepTCFlows(); err == nil {
+		recoveryPending = recoveryPending || !result.Complete
 	}
 	pending := round.local.more() || round.shared.more() || recoveryPending
 	if !pending {

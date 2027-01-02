@@ -306,7 +306,7 @@ func listLocalInterfaceRouteState(prefixes []netip.Prefix) (map[localInterfaceRo
 			}
 			var source netip.Addr
 			if route.Src != nil {
-				source, _ = netip.AddrFromSlice(route.Src)
+				source, _ = netip.AddrFromSlice(route.Src.IP)
 				source = source.Unmap()
 			}
 			current[localInterfaceRouteKey{prefix: prefix, linkIndex: route.LinkIndex}] = localInterfaceRoute{

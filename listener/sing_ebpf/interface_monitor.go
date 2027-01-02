@@ -10,13 +10,12 @@ import (
 	"sync"
 	"time"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	EBPFRuntime "github.com/metacubex/mihomo-ebpf/runtime"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/netchange"
 	"github.com/metacubex/mihomo/component/power"
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/log"
-	"github.com/sagernet/netlink"
 
 	tun "github.com/metacubex/sing-tun"
 	"github.com/metacubex/sing/common/control"
@@ -252,7 +251,7 @@ var tcDriftCheckInterval = 10 * time.Minute
 // tcSharedRewriteOutcome itself is not scoped to shared packet-rewrite
 // specifically despite the name, which is kept because the shared
 // packet-rewrite step is where the classification originated and where
-// sharedRewriteDataPlane.retryOutcome still names it.
+// sharedRewrite.retryOutcome still names it.
 type tcSharedRewriteOutcome int
 
 const (
@@ -304,7 +303,7 @@ func (c tcRetryComponent) String() string {
 // recovery.
 //
 //   - sharedRewrite: the shared packet-rewrite attach step specifically
-//     (sharedRewriteDataPlane.retryOutcome is this field's classifier).
+//     (sharedRewrite.retryOutcome is this field's classifier).
 //   - general: every other TC step in updateTCInterfaces -- inventory,
 //     topology, infrastructure, the attachment reconcile itself, and host
 //     address policy. These are combined into one bucket rather than tracked
@@ -564,18 +563,9 @@ func nextTCRetryDelay(current time.Duration) time.Duration {
 // an attach can only help while the backend is still usable: once it is closed
 // or has to be rebuilt, every later attempt fails the same way and recovery has
 // to come from a restart instead.
-func (d *sharedRewriteDataPlane) retryOutcome() tcSharedRewriteOutcome {
-	if d == nil {
-		return tcSharedRewriteUnrecoverable
-	}
-	d.access.Lock()
-	defer d.access.Unlock()
-	// A backend that has not been built yet is neither closed nor invalid: the
-	// next attempt may manage to build it.
-	if d.backend == nil {
-		return tcSharedRewriteRecoverable
-	}
-	if d.backend.IsClosed() || d.backend.RequiresRebuild() {
+func (s *sharedRewrite) retryOutcome() tcSharedRewriteOutcome {
+	state := s.dataPlane.State()
+	if state.Closed || state.BackendClosed || state.RequiresRebuild {
 		return tcSharedRewriteUnrecoverable
 	}
 	return tcSharedRewriteRecoverable
@@ -621,7 +611,7 @@ func (i *Inbound) updateTCInterfaces(ctx context.Context) (outcome tcUpdateOutco
 	outcome.fakeIPRanges = i.retryFakeIPRangesIfNeeded()
 	defaultInterface := i.monitoredDefaultInterfaceName()
 	localTCEnabled := i.localTCEnabled()
-	localInterface, err := availableLocalTCInterface(localTCEnabled, defaultInterface)
+	localInterface, err := EBPFRuntime.AvailableLocalTCInterface(localTCEnabled, defaultInterface)
 	if err != nil {
 		i.interfaceWarnings.topology.warn(i.logWarn, "inspect TC eBPF local interface: ", err)
 		outcome.general = tcSharedRewriteRecoverable
@@ -636,23 +626,18 @@ func (i *Inbound) updateTCInterfaces(ctx context.Context) (outcome tcUpdateOutco
 		tcSharedInterfaces = nil
 	}
 	hostAddresses := i.hostAddresses()
-	sharedDataPlane := (*sharedRewriteDataPlane)(nil)
-	if i.sharedRewrite != nil {
-		sharedDataPlane = i.sharedRewrite.dataPlane
-	}
-	if sharedDataPlane != nil {
-		previous := sharedDataPlane.attachmentDescriptions()
-		if err = sharedDataPlane.reconcile(sharedInterfaces, hostAddresses); err != nil {
+	if shared := i.sharedRewrite; shared != nil {
+		previous := shared.attachmentDescriptions()
+		if err = shared.reconcile(sharedInterfaces, hostAddresses); err != nil {
 			i.interfaceWarnings.reconcile.warn(i.logWarn, "refresh shared packet-rewrite interfaces: ", err)
-			outcome.sharedRewrite = sharedDataPlane.retryOutcome()
+			outcome.sharedRewrite = shared.retryOutcome()
 		} else {
 			outcome.sharedRewrite = tcSharedRewriteSettled
-			if attachments := sharedDataPlane.attachmentDescriptions(); !slices.Equal(previous, attachments) {
+			if attachments := shared.attachmentDescriptions(); !slices.Equal(previous, attachments) {
 				log.Debugln("[EBPF] shared packet-rewrite attachments updated: attachments=[%s]", strings.Join(attachments, ", "))
 			}
 		}
 	} else {
-		// No shared packet-rewrite data plane to run: nothing to recover.
 		outcome.sharedRewrite = tcSharedRewriteSettled
 	}
 	infrastructureChanged, err := i.repairTCInfrastructure()
@@ -713,7 +698,7 @@ func (i *Inbound) repairTCInfrastructure() (bool, error) {
 	if i.tcDataPlane == nil {
 		return false, nil
 	}
-	return i.tcDataPlane.repairInfrastructure()
+	return i.tcDataPlane.RepairInfrastructure()
 }
 
 func (i *Inbound) monitoredDefaultInterfaceName() string {
@@ -721,20 +706,6 @@ func (i *Inbound) monitoredDefaultInterfaceName() string {
 	state.access.Lock()
 	defer state.access.Unlock()
 	return state.defaultInterfaceName
-}
-
-func availableLocalTCInterface(enabled bool, interfaceName string) (string, error) {
-	if !enabled || interfaceName == "" {
-		return "", nil
-	}
-	_, err := netlink.LinkByName(interfaceName)
-	if err != nil && tcLinkNotFound(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", E.Cause(err, "find local TC eBPF interface ", interfaceName)
-	}
-	return interfaceName, nil
 }
 
 // sharedAllowsDefaultUpstream reports whether the operator asked to keep
@@ -759,7 +730,7 @@ func (i *Inbound) tcAttachmentStateChanged(localInterface string, sharedInterfac
 	if i.tcDataPlane == nil {
 		return false, nil
 	}
-	return i.tcDataPlane.attachmentStateChanged(localInterface, sharedInterfaces)
+	return i.tcDataPlane.AttachmentStateChanged(localInterface, sharedInterfaces)
 }
 
 func (i *Inbound) tcAttachmentDescriptions() []string {
@@ -768,7 +739,12 @@ func (i *Inbound) tcAttachmentDescriptions() []string {
 	if i.tcDataPlane == nil {
 		return nil
 	}
-	return i.tcDataPlane.attachmentDescriptions()
+	attachments := i.tcDataPlane.AttachmentDiagnostics()
+	descriptions := make([]string, 0, len(attachments))
+	for _, a := range attachments {
+		descriptions = append(descriptions, a.InterfaceName+":"+a.Role+":"+a.Mechanism)
+	}
+	return descriptions
 }
 
 func (i *Inbound) updateTCHostAddresses(hostAddresses []netip.Addr) error {
@@ -777,7 +753,7 @@ func (i *Inbound) updateTCHostAddresses(hostAddresses []netip.Addr) error {
 	if i.tcDataPlane == nil {
 		return nil
 	}
-	return i.tcDataPlane.updateHostAddresses(hostAddresses)
+	return i.tcDataPlane.UpdateHostAddresses(hostAddresses)
 }
 
 func (i *Inbound) hostAddresses() []netip.Addr {
@@ -807,93 +783,4 @@ func collectHostAddresses(interfaces map[string]*iface.Interface) []netip.Addr {
 	})
 	addresses = slices.Compact(addresses)
 	return addresses
-}
-
-func (d *tcDataPlane) attachmentStateChanged(localInterface string, sharedInterfaces []string) (bool, error) {
-	d.access.Lock()
-	defer d.access.Unlock()
-	desired, err := d.desiredAttachmentState(localInterface, sharedInterfaces)
-	if err != nil {
-		return false, err
-	}
-	if tcAttachmentTopologyChanged(d.attachments, desired) {
-		return true, nil
-	}
-	for _, attachment := range d.attachments {
-		if localInterface == "" && attachment.role.local {
-			if _, err = netlink.LinkByName(attachment.interfaceName); tcLinkNotFound(err) {
-				continue
-			}
-			if err != nil {
-				return false, err
-			}
-		}
-		attached, err := attachment.filtersAttached(d.priority, d.backend.FakeIPICMPEnabled())
-		if err != nil {
-			return false, err
-		}
-		if !attached {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-type tcAttachmentState struct {
-	index   int
-	framing ECommon.TCLinkFraming
-	role    tcInterfaceRole
-}
-
-func desiredTCAttachmentState(
-	localInterface string,
-	sharedInterfaces []string,
-	linkByName func(string) (netlink.Link, error),
-) (map[string]tcAttachmentState, error) {
-	roles := make(map[string]tcInterfaceRole, len(sharedInterfaces)+1)
-	if localInterface != "" {
-		roles[localInterface] = tcInterfaceRole{local: true}
-	}
-	for _, interfaceName := range sharedInterfaces {
-		role := roles[interfaceName]
-		role.shared = true
-		roles[interfaceName] = role
-	}
-	interfaces := make(map[string]tcAttachmentState, len(roles))
-	for interfaceName, role := range roles {
-		link, err := linkByName(interfaceName)
-		if err != nil && tcLinkNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return nil, E.Cause(err, "find TC eBPF interface ", interfaceName)
-		}
-		if link == nil || link.Attrs() == nil {
-			return nil, E.New("invalid TC eBPF interface ", interfaceName)
-		}
-		framing, err := tcLinkFraming(link)
-		if err != nil {
-			return nil, err
-		}
-		interfaces[interfaceName] = tcAttachmentState{
-			index:   link.Attrs().Index,
-			framing: framing,
-			role:    role,
-		}
-	}
-	return interfaces, nil
-}
-
-func tcAttachmentTopologyChanged(attachments []*tcInterfaceAttachment, desired map[string]tcAttachmentState) bool {
-	if len(attachments) != len(desired) {
-		return true
-	}
-	for _, attachment := range attachments {
-		state, loaded := desired[attachment.interfaceName]
-		if !loaded || state.index != attachment.interfaceIndex ||
-			state.framing != attachment.framing || state.role != attachment.role {
-			return true
-		}
-	}
-	return false
 }

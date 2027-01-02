@@ -171,7 +171,7 @@ func (i *Inbound) updateFakeIPRanges(ipv4 netip.Prefix, ipv6 netip.Prefix) {
 	previousIPv4, previousIPv6 := i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix
 	i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix = ipv4, ipv6
 	// Fake-IP interception takes precedence over static port bypass in every data plane.
-	if err = i.compilePolicyLocked(); err != nil {
+	if err = i.validatePolicyLocked(); err != nil {
 		i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix = previousIPv4, previousIPv6
 		i.policyAccess.Unlock()
 		i.bypassRuleSetAccess.Unlock()
@@ -267,18 +267,19 @@ func (i *Inbound) fakeIPRangeBackendRequiresRebuild() bool {
 func (i *Inbound) applyFakeIPRanges(ipv4 netip.Prefix, ipv6 netip.Prefix) bool {
 	complete := true
 	if backend := i.cgroupBackendInstance(); backend != nil {
-		changed, err := backend.SetFakeIPRanges(ipv4, ipv6)
+		changed, err := backend.SetMandatoryDestinations(ipv4, ipv6)
 		logFakeIPRangeUpdate("local cgroup", ipv4, ipv6, changed, err)
 		complete = complete && err == nil
 	}
 	if backend := i.tcBackend(); backend != nil {
-		changed, err := backend.SetFakeIPRanges(ipv4, ipv6)
+		local, shared := i.tcForcedDestinations(ipv4, ipv6)
+		changed, err := backend.UpdateForcedDestinationDecisions(local, shared)
 		logFakeIPRangeUpdate("TC", ipv4, ipv6, changed, err)
 		complete = complete && err == nil
 	}
 	if shared := i.sharedRewrite; shared != nil {
 		if backend := shared.sharedBackendInstance(); backend != nil && !backend.IsClosed() {
-			changed, err := backend.SetFakeIPRanges(ipv4, ipv6)
+			changed, err := backend.UpdateForcedDestinationDecisions(i.sharedRewriteForcedDestinations(ipv4, ipv6), ipv4)
 			logFakeIPRangeUpdate("shared packet-rewrite", ipv4, ipv6, changed, err)
 			complete = complete && err == nil
 		}

@@ -114,19 +114,3 @@ func (i *Inbound) removeLocalRoutes() error {
 	}
 	return err
 }
-
-func candidateOverlapsInterface(candidate netip.Prefix) bool {
-	loopback, err := netlink.LinkByName("lo")
-	if err != nil {
-		return false
-	}
-	family := unix.AF_INET
-	if candidate.Addr().Is6() {
-		family = unix.AF_INET6
-	}
-	return checkRedirectRouteConflict(loopback.Attrs().Index, family, candidate) != nil
-}
-
-func localRedirectCandidates() (netip.Prefix, error) {
-	return netip.Prefix{}, nil
-}

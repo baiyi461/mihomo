@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -162,7 +163,7 @@ func (i *Inbound) bypassRuleSetBackendRequiresRebuildLocked() bool {
 
 // sharedRewriteBackend is the shared packet-rewrite backend, or nil when that
 // data plane is not running.
-func (i *Inbound) sharedRewriteBackend() *ECommon.SharedNetworkBackend {
+func (i *Inbound) sharedRewriteBackend() *MEBPF.SharedPacketRewriteBackend {
 	if i.sharedRewrite == nil {
 		return nil
 	}
@@ -172,12 +173,10 @@ func (i *Inbound) sharedRewriteBackend() *ECommon.SharedNetworkBackend {
 // bypassRuleSetPrefixesLocked combines the current provider CIDRs with the
 // compiled ordered static route prefix. Missing provider tags are omitted: a
 // provider removed from the running config must stop contributing kernel policy.
-func (i *Inbound) bypassRuleSetPrefixesLocked() (prefixes, dnsPrefixes []netip.Prefix) {
+func (i *Inbound) bypassRuleSetPrefixesLocked() []netip.Prefix {
 	resolved := i.resolveBypassRuleSetsLocked()
-	dnsPrefixes = collectBypassPrefixes(resolved, mergeRuleSetTags(i.bypassRuleSetTags, i.staticBypassRuleSetTags))
-	dnsPrefixes = append(dnsPrefixes, i.staticBypassCIDR...)
-	prefixes = append(collectBypassPrefixes(resolved, i.ruleSetRefreshTags()), i.staticBypassCIDR...)
-	return keepExactBypassPrefixes(prefixes), keepExactBypassPrefixes(dnsPrefixes)
+	prefixes := append(collectBypassPrefixes(resolved, i.ruleSetRefreshTags()), i.staticBypassCIDR...)
+	return keepExactBypassPrefixes(prefixes)
 }
 
 // resolveBypassRuleSetsLocked resolves each configured tag once and warns when
@@ -226,46 +225,41 @@ func collectBypassPrefixes(resolved map[string][]netip.Prefix, tags []string) []
 	return prefixes
 }
 
-func (i *Inbound) appendBypassPortPolicySteps(steps []reversibleStep) []reversibleStep {
-	localNext := effectiveBypassPortRanges(i.localBypassPort, i.staticBypassPorts, i.localDNSMode)
-	localPrevious := effectiveBypassPortRanges(i.localBypassPort, i.appliedStaticBypassPorts, i.localDNSMode)
-	sharedNext := effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode)
-	sharedPrevious := effectiveBypassPortRanges(i.sharedBypassPort, i.appliedStaticBypassPorts, i.sharedDNSMode)
+// policyStep applies or restores decisions while the caller holds bypassRuleSetAccess.
+// The backend rolls back its own mutating call on error.
+func policyStep[T any](name string, update func([]T) (bool, error), decisions func(bool) []T) reversibleStep {
+	apply := func(previous bool) error {
+		_, err := update(decisions(previous))
+		return err
+	}
+	return reversibleStep{name: name, apply: func() error { return apply(false) }, revert: func() error { return apply(true) }}
+}
 
+func (i *Inbound) appendBypassPortPolicySteps(steps []reversibleStep) []reversibleStep {
+	appendScope := func(name string, update func([]MEBPF.PortDecision) (bool, error), base []ECommon.PortRange, mode string, compile func([]ECommon.PortRange) []MEBPF.PortDecision) {
+		steps = append(steps, policyStep(name, update, func(previous bool) []MEBPF.PortDecision {
+			ports := i.staticBypassPorts
+			if previous {
+				ports = i.appliedStaticBypassPorts
+			}
+			return compile(effectiveBypassPortRanges(base, ports, mode))
+		}))
+	}
 	if backend := i.tcBackend(); backend != nil {
 		if i.localTCEnabled() {
-			steps = append(steps, reversibleStep{
-				name:   "TC local bypass port policy",
-				apply:  func() error { _, applyErr := backend.UpdateCompiledLocalBypassPortPolicy(localNext); return applyErr },
-				revert: func() error { _, undoErr := backend.UpdateCompiledLocalBypassPortPolicy(localPrevious); return undoErr },
-			})
+			appendScope("TC local bypass port policy", backend.UpdateLocalPortDecisions, i.localBypassPort, i.localDNSMode,
+				func(ports []ECommon.PortRange) []MEBPF.PortDecision { return i.tcPortDecisions(ports, false) })
 		}
 		if i.sharedSocketAssignEnabled() {
-			steps = append(steps, reversibleStep{
-				name:  "TC shared bypass port policy",
-				apply: func() error { _, applyErr := backend.UpdateCompiledSharedBypassPortPolicy(sharedNext); return applyErr },
-				revert: func() error {
-					_, undoErr := backend.UpdateCompiledSharedBypassPortPolicy(sharedPrevious)
-					return undoErr
-				},
-			})
+			appendScope("TC shared bypass port policy", backend.UpdateSharedPortDecisions, i.sharedBypassPort, i.sharedDNSMode,
+				func(ports []ECommon.PortRange) []MEBPF.PortDecision { return i.tcPortDecisions(ports, true) })
 		}
 	}
-	if i.localCgroupEnabled() {
-		if backend := i.cgroupBackendInstance(); backend != nil {
-			steps = append(steps, reversibleStep{
-				name:   "cgroup bypass port policy",
-				apply:  func() error { _, applyErr := backend.UpdateCompiledBypassPortPolicy(localNext); return applyErr },
-				revert: func() error { _, undoErr := backend.UpdateCompiledBypassPortPolicy(localPrevious); return undoErr },
-			})
-		}
+	if backend := i.cgroupBackendInstance(); i.localCgroupEnabled() && backend != nil {
+		appendScope("cgroup bypass port policy", backend.UpdatePortDecisions, i.localBypassPort, i.localDNSMode, i.cgroupPortDecisions)
 	}
 	if backend := i.sharedRewriteBackend(); backend != nil {
-		steps = append(steps, reversibleStep{
-			name:   "shared packet-rewrite bypass port policy",
-			apply:  func() error { _, applyErr := backend.UpdateCompiledBypassPortPolicy(sharedNext); return applyErr },
-			revert: func() error { _, undoErr := backend.UpdateCompiledBypassPortPolicy(sharedPrevious); return undoErr },
-		})
+		appendScope("shared packet-rewrite bypass port policy", backend.UpdatePortDecisions, i.sharedBypassPort, i.sharedDNSMode, i.sharedRewritePortDecisions)
 	}
 	return steps
 }
@@ -274,7 +268,7 @@ func (i *Inbound) refreshBypassCIDRsLocked() error {
 	if i.bypassSplit {
 		return i.refreshSplitBypassCIDRsLocked()
 	}
-	prefixes, dnsPrefixes := i.bypassRuleSetPrefixesLocked()
+	prefixes := i.bypassRuleSetPrefixesLocked()
 	if conflicts := i.fakeIPBypassConflictCount(prefixes); conflicts > 0 {
 		log.Warnln("[EBPF] FakeIP force interception overrides bypass_rule_set CIDRs: overlaps=%d", conflicts)
 	}
@@ -282,62 +276,7 @@ func (i *Inbound) refreshBypassCIDRsLocked() error {
 	if err != nil {
 		return err
 	}
-	i.expectBypassPolicy(policy, policy)
-	// One policy has to reach every data plane or none of them. Applying in
-	// sequence and returning on the first error leaves the planes disagreeing
-	// about what to bypass -- TC proxying a CIDR cgroup lets past, or the
-	// reverse -- silently and permanently, since nothing revisits a rule set
-	// that did not change again. So each write records how to undo itself, and
-	// a failure puts the previous policy back before reporting.
-	previousPolicy := i.bypassRuleSetPolicy
-	var steps []reversibleStep
-	if backend := i.tcBackend(); backend != nil {
-		steps = append(steps, reversibleStep{
-			name:   "TC bypass policy",
-			apply:  func() error { _, applyErr := backend.UpdateCompiledBypassCIDR(policy); return applyErr },
-			revert: func() error { _, undoErr := backend.UpdateCompiledBypassCIDR(previousPolicy); return undoErr },
-		})
-	}
-	if backend := i.cgroupBackendInstance(); backend != nil {
-		previousIPv4, previousIPv6 := backend.BypassCIDRCount()
-		steps = append(steps, reversibleStep{
-			name:   "cgroup bypass policy",
-			apply:  func() error { _, applyErr := backend.UpdateCompiledBypassCIDR(policy); return applyErr },
-			revert: func() error { _, undoErr := backend.UpdateCompiledBypassCIDR(previousPolicy); return undoErr },
-		})
-		if shared := i.sharedRewriteBackend(); shared != nil {
-			steps = append(steps, reversibleStep{
-				name: "shared packet-rewrite bypass policy",
-				// The shared plane mirrors the cgroup's counts rather than
-				// compiling its own copy, so this reads them after the cgroup
-				// step has installed the new policy.
-				apply: func() error {
-					ipv4Count, ipv6Count := backend.BypassCIDRCount()
-					return shared.SetBypassCIDRState(ipv4Count, ipv6Count)
-				},
-				revert: func() error { return shared.SetBypassCIDRState(previousIPv4, previousIPv6) },
-			})
-		}
-	} else if shared := i.sharedRewriteBackend(); shared != nil {
-		steps = append(steps, reversibleStep{
-			name:   "shared packet-rewrite bypass policy",
-			apply:  func() error { _, applyErr := shared.UpdateCompiledBypassCIDR(policy); return applyErr },
-			revert: func() error { _, undoErr := shared.UpdateCompiledBypassCIDR(previousPolicy); return undoErr },
-		})
-	}
-
-	// Committed only once every plane has it. No step reads these fields -- the
-	// revert closures captured previousPolicy above -- and every reader holds
-	// the lock this function is called with, so there is nothing to restore on
-	// failure if nothing was published in the first place.
-	steps = i.appendBypassPortPolicySteps(steps)
-	if err, rollbackFailed := applyReversibleStepsTracked(steps); err != nil {
-		i.bypassRuleSetNeedsRetry = true
-		i.bypassPolicyState.fail(rollbackFailed || i.bypassRuleSetBackendRequiresRebuildLocked())
-		return err
-	}
-	i.commitBypassPolicyLocked(policy, policy, policy, dnsPrefixes)
-	return nil
+	return i.applyBypassPolicyLocked(policy, policy, policy, prefixes)
 }
 
 // refreshSplitBypassCIDRsLocked is refreshBypassCIDRsLocked for scopes that
@@ -368,50 +307,38 @@ func (i *Inbound) refreshSplitBypassCIDRsLocked() error {
 	if err != nil {
 		return err
 	}
-	i.expectBypassPolicy(localPolicy, sharedPolicy)
 	// Counted on the union, so a rule set both roles list is not counted twice.
 	if conflicts := i.fakeIPBypassConflictCount(unionPolicy.Prefixes()); conflicts > 0 {
 		log.Warnln("[EBPF] FakeIP force interception overrides bypass_rule_set CIDRs: overlaps=%d", conflicts)
 	}
-	previousLocal, previousShared := i.bypassRuleSetPolicy, i.sharedBypassRuleSetPolicy
+	return i.applyBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy, dnsPrefixes)
+}
+
+func (i *Inbound) applyBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy ECommon.BypassCIDRPolicy, dnsPrefixes []netip.Prefix) error {
+	i.expectBypassPolicy(localPolicy, sharedPolicy)
 	var steps []reversibleStep
+	appendScope := func(name string, update func([]MEBPF.CIDRDecision) (bool, error), next, before ECommon.BypassCIDRPolicy, bypassPrivate bool) {
+		steps = append(steps, policyStep(name, update, func(previous bool) []MEBPF.CIDRDecision {
+			if previous {
+				return cgroupPassDecisions(before, bypassPrivate)
+			}
+			return cgroupPassDecisions(next, bypassPrivate)
+		}))
+	}
+	previousLocal, previousShared := i.bypassRuleSetPolicy, i.sharedBypassRuleSetPolicy
 	if backend := i.tcBackend(); backend != nil {
-		// One TC backend carries whichever TC paths are enabled. Its common
-		// table belongs to the local path when that path runs on TC and to the
-		// shared path otherwise; with both on TC the shared path is given a
-		// table of its own.
-		commonPolicy, previousCommon := sharedPolicy, previousShared
 		if i.localTCEnabled() {
-			commonPolicy, previousCommon = localPolicy, previousLocal
+			appendScope("TC local bypass policy", backend.UpdateLocalDestinationDecisions, localPolicy, previousLocal, i.localPolicy.BypassPrivateAddress)
 		}
-		steps = append(steps, reversibleStep{
-			name:   "TC bypass policy",
-			apply:  func() error { _, applyErr := backend.UpdateCompiledBypassCIDR(commonPolicy); return applyErr },
-			revert: func() error { _, undoErr := backend.UpdateCompiledBypassCIDR(previousCommon); return undoErr },
-		})
-		if i.localTCEnabled() && i.sharedSocketAssignEnabled() {
-			steps = append(steps, reversibleStep{
-				name:   "TC shared bypass policy",
-				apply:  func() error { _, applyErr := backend.UpdateCompiledSharedBypassCIDR(sharedPolicy); return applyErr },
-				revert: func() error { _, undoErr := backend.UpdateCompiledSharedBypassCIDR(previousShared); return undoErr },
-			})
+		if i.sharedSocketAssignEnabled() {
+			appendScope("TC shared bypass policy", backend.UpdateSharedDestinationDecisions, sharedPolicy, previousShared, i.sharedBypassPrivate)
 		}
 	}
 	if backend := i.cgroupBackendInstance(); backend != nil {
-		steps = append(steps, reversibleStep{
-			name:   "cgroup bypass policy",
-			apply:  func() error { _, applyErr := backend.UpdateCompiledBypassCIDR(localPolicy); return applyErr },
-			revert: func() error { _, undoErr := backend.UpdateCompiledBypassCIDR(previousLocal); return undoErr },
-		})
+		appendScope("cgroup bypass policy", backend.UpdateDestinationDecisions, localPolicy, previousLocal, i.localPolicy.BypassPrivateAddress)
 	}
-	// Split, the shared packet-rewrite plane keeps a table of its own instead of
-	// borrowing the cgroup's; see sharedRewrite.prepareBackend.
-	if shared := i.sharedRewriteBackend(); shared != nil {
-		steps = append(steps, reversibleStep{
-			name:   "shared packet-rewrite bypass policy",
-			apply:  func() error { _, applyErr := shared.UpdateCompiledBypassCIDR(sharedPolicy); return applyErr },
-			revert: func() error { _, undoErr := shared.UpdateCompiledBypassCIDR(previousShared); return undoErr },
-		})
+	if backend := i.sharedRewriteBackend(); backend != nil {
+		appendScope("shared packet-rewrite bypass policy", backend.UpdateDestinationDecisions, sharedPolicy, previousShared, i.sharedBypassPrivate)
 	}
 	steps = i.appendBypassPortPolicySteps(steps)
 	if err, rollbackFailed := applyReversibleStepsTracked(steps); err != nil {

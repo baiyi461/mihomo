@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -84,7 +84,7 @@ const (
 	datapathStatTCListenerSocketMissing datapathStat = iota
 	datapathStatTCSKAssignFailed
 	datapathStatTCAssignmentUpdateFailed
-	datapathStatTCDeliveryRewriteFailed
+	datapathStatTCReturnGenerationMismatch
 	datapathStatTCReturnUpdateFailed
 	datapathStatTCReturnLookupFailed
 	datapathStatTCReturnConflict
@@ -127,8 +127,8 @@ var datapathStatDescriptors = [datapathStatCount]datapathStatDescriptor{
 	datapathStatTCAssignmentUpdateFailed: {
 		name: "tc_assignment_update_failed", level: datapathReportInfo, heavy: datapathHeavySustainedDelta,
 	},
-	datapathStatTCDeliveryRewriteFailed: {
-		name: "tc_delivery_rewrite_failed", level: datapathReportInfo, heavy: datapathHeavySustainedDelta,
+	datapathStatTCReturnGenerationMismatch: {
+		name: "tc_return_generation_mismatch", level: datapathReportInfo, heavy: datapathHeavySustainedDelta,
 	},
 	datapathStatSharedTokenReservationFailure: {
 		name: "shared_token_reservation_failure", level: datapathReportInfo, heavy: datapathHeavySustainedDelta,
@@ -287,11 +287,11 @@ func (s inboundDatapathStatSource) readDatapathStats() []datapathStatReading {
 		}
 	}
 	if backend := s.inbound.tcBackend(); backend != nil {
-		if stats, err := backend.TCStats(); err == nil {
+		if stats, err := backend.Stats(); err == nil {
 			readings = append(readings, tcDatapathStatReadings(stats)...)
 		}
 		readings = appendFakeIPICMPReading(readings, datapathStatTCFakeIPICMPRewriteFailure,
-			backend.FakeIPICMPEnabled(), backend.FakeIPICMPRewriteFailureCount)
+			backend.ICMPEchoReplyEnabled(), backend.ICMPEchoRewriteFailureCount)
 	}
 	// sharedRewrite is read without a lock, as the UDP janitor does: Close stops
 	// and joins this reporter before it clears the field.
@@ -304,7 +304,7 @@ func (s inboundDatapathStatSource) readDatapathStats() []datapathStatReading {
 				readings = append(readings, datapathStatReading{datapathStatSharedRewriteFailure, failures})
 			}
 			readings = appendFakeIPICMPReading(readings, datapathStatSharedFakeIPICMPRewriteFailure,
-				backend.FakeIPICMPEnabled(), backend.FakeIPICMPRewriteFailureCount)
+				backend.ICMPEchoReplyEnabled(), backend.ICMPEchoRewriteFailureCount)
 		}
 	}
 	return readings
@@ -399,15 +399,15 @@ func (i *Inbound) stopDatapathReporter() {
 // under. Kept apart from the rest of the read so the pairing is reachable
 // without a kernel: it is the one place a field and its label can be swapped,
 // and a swap sends an operator after the wrong subsystem.
-func tcDatapathStatReadings(stats ECommon.TCStats) []datapathStatReading {
+func tcDatapathStatReadings(stats MEBPF.TCStats) []datapathStatReading {
 	return []datapathStatReading{
-		{datapathStatTCListenerSocketMissing, stats.ListenerSocketMissing},
-		{datapathStatTCSKAssignFailed, stats.SKAssignFailed},
-		{datapathStatTCAssignmentUpdateFailed, stats.AssignmentUpdateFailed},
-		{datapathStatTCDeliveryRewriteFailed, stats.DeliveryRewriteFailed},
-		{datapathStatTCReturnUpdateFailed, stats.ReturnUpdateFailed},
-		{datapathStatTCReturnLookupFailed, stats.ReturnLookupFailed},
-		{datapathStatTCReturnConflict, stats.ReturnConflict},
+		{datapathStatTCListenerSocketMissing, stats.SocketLookupFailures},
+		{datapathStatTCSKAssignFailed, stats.SKAssignFailures},
+		{datapathStatTCAssignmentUpdateFailed, stats.AssignmentUpdateFailures},
+		{datapathStatTCReturnGenerationMismatch, stats.ReturnGenerationMismatch},
+		{datapathStatTCReturnUpdateFailed, stats.ReturnUpdateFailures},
+		{datapathStatTCReturnLookupFailed, stats.ReturnFlowMissing},
+		{datapathStatTCReturnConflict, stats.ReturnConflicts},
 	}
 }
 

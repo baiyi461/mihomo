@@ -176,7 +176,7 @@ func TestLocalRouteSetPreservesExistingLoopbackRoute(t *testing.T) {
 		LinkIndex: loopback.Attrs().Index,
 		Family:    unix.AF_INET,
 		Dst:       prefixIPNet(routeTestIPv4Prefix),
-		Src:       net.IPv4(127, 0, 0, 1),
+		Src:       &net.IPNet{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.CIDRMask(0, 32)},
 		Scope:     netlink.SCOPE_HOST,
 		Table:     unix.RT_TABLE_LOCAL,
 		Type:      unix.RTN_LOCAL,
@@ -221,7 +221,7 @@ func TestLocalRouteSetRejectsForeignReplacement(t *testing.T) {
 		LinkIndex: uplink.Attrs().Index,
 		Family:    unix.AF_INET,
 		Dst:       prefixIPNet(routeTestIPv4Prefix),
-		Src:       net.IPv4(10, 252, 0, 1),
+		Src:       &net.IPNet{IP: net.IPv4(10, 252, 0, 1).To4(), Mask: net.CIDRMask(0, 32)},
 		Scope:     netlink.SCOPE_HOST,
 		Table:     unix.RT_TABLE_LOCAL,
 		Type:      unix.RTN_LOCAL,
@@ -244,7 +244,7 @@ func requireRouteTestForeignRoute(t *testing.T, expected netlink.Route) {
 	t.Helper()
 	routes, err := netlink.RouteListFiltered(expected.Family, &expected,
 		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST|netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_PRIORITY)
-	if err != nil || len(routes) != 1 || routes[0].LinkIndex != expected.LinkIndex || !routes[0].Src.Equal(expected.Src) {
+	if err != nil || len(routes) != 1 || routes[0].LinkIndex != expected.LinkIndex || routes[0].Src == nil || !routes[0].Src.IP.Equal(expected.Src.IP) {
 		t.Fatalf("foreign route was changed or removed: routes=%v error=%v", routes, err)
 	}
 }

@@ -79,19 +79,6 @@ func validateFakeIPICMP(
 	return E.New("fakeip_icmp=reply requires local.data_plane=tc or shared interception (either shared.data_plane) to be enabled")
 }
 
-func normalizeMode(mode string) (string, bool, bool, error) {
-	switch mode {
-	case "", ebpfModeLocal:
-		return ebpfModeLocal, true, false, nil
-	case ebpfModeShared:
-		return ebpfModeShared, false, true, nil
-	case ebpfModeHybrid:
-		return ebpfModeHybrid, true, true, nil
-	default:
-		return "", false, false, E.New("unknown eBPF mode: ", mode)
-	}
-}
-
 func normalizeDNSMode(mode string) (string, error) {
 	switch mode {
 	case "", dnsModeHijack:

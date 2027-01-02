@@ -39,10 +39,11 @@ func BenchmarkForwardLocalUDP(b *testing.B) {
 	inbound := &Inbound{tunnel: dropTunnel{}}
 	client := netip.MustParseAddrPort("192.0.2.10:40000")
 	destination := netip.MustParseAddrPort("198.51.100.10:443")
+	state := inbound.udpClientTable.loadOrCreate(client)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		inbound.forwardLocalUDP(benchmarkPayload(), client, destination, false)
+		inbound.forwardLocalUDPState(benchmarkPayload(), client, destination, state)
 	}
 }
 
@@ -53,10 +54,11 @@ func BenchmarkForwardSharedUDP(b *testing.B) {
 	shared := &sharedRewrite{inbound: inbound}
 	client := netip.MustParseAddrPort("192.0.2.10:40000")
 	destination := netip.MustParseAddrPort("198.51.100.10:443")
+	state := shared.sharedUDPClientTable.loadOrCreate(client)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		shared.forwardSharedUDP(benchmarkPayload(), client, destination, nil)
+		shared.forwardSharedUDP(benchmarkPayload(), client, destination, state)
 	}
 }
 
@@ -81,7 +83,7 @@ func BenchmarkPacketDestinationsFromOOB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if _, _, _, err := packetDestinationsFromOOB(oob); err != nil {
+		if _, _, err := packetDestinationsFromOOB(oob); err != nil {
 			b.Fatal(err)
 		}
 	}

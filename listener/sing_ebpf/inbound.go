@@ -13,7 +13,8 @@ import (
 	"sync"
 	"syscall"
 
-	CiliumEBPF "github.com/cilium/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
+	EBPFRuntime "github.com/metacubex/mihomo-ebpf/runtime"
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/atomic"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
@@ -70,7 +71,6 @@ type Inbound struct {
 	sharedBypassPrivate bool
 	tcPriority          uint16
 	localPolicy         ECommon.LocalPolicy
-	compiledPolicy      ECommon.CompiledPolicy
 	sharedOptions       LC.EBPFShared
 	sharedIncludeMAC    []ECommon.MACAddress
 	sharedExcludeMAC    []ECommon.MACAddress
@@ -102,30 +102,33 @@ type Inbound struct {
 	// interface-update scheduler picks it up; see fakeip.go.
 	fakeIPRangeNeedsRetry bool
 
-	// policyAccess guards compiledPolicy and the fake-ip prefixes once the
+	// policyAccess guards the fake-ip prefixes and retry state once the
 	// inbound is running: the fake-ip observer rewrites them while a shared
 	// data plane may be building a backend from the snapshot.
 	policyAccess sync.RWMutex
 
-	selfBypass       *ECommon.SelfBypass
-	selfBypassCgroup bool
-	processTracker   *ECommon.ProcessTracker
+	tcSelfBypass     *MEBPF.SelfBypass
+	cgroupSelfBypass *MEBPF.SelfBypass
+	processTracker   *MEBPF.ProcessTracker
 
 	tcListeners       internalListenerSet
-	tcNamespace       *TCNamespace
+	tcNamespace       *EBPFRuntime.TCNamespace
 	listeners         internalListenerSet
 	udpClientTable    udpClientTable
 	udpReplySockets   udpReplySocketPool
 	udpWarnings       udpWarningLimiters
 	interfaceWarnings interfaceWarningLimiters
 
-	cgroupBackend       *ECommon.CgroupBackend
-	cgroupBackendAccess sync.RWMutex
-	tcDataPlane         *tcDataPlane
-	tcDataPlaneAccess   sync.RWMutex
-	interfaceMonitor    tcInterfaceMonitor
-	lifecycleAccess     sync.RWMutex
-	localRoutes         *localRouteSet
+	cgroupBackend     atomic.Pointer[cgroupBackend]
+	tcBackendRef      atomic.Pointer[MEBPF.TCBackend]
+	tcDataPlane       EBPFRuntime.TCRuntime
+	tcFlowWake        chan struct{}
+	tcMaintenanceMu   sync.Mutex
+	tcMaintenance     [2]ECommon.MapMaintenance
+	tcDataPlaneAccess sync.RWMutex
+	interfaceMonitor  tcInterfaceMonitor
+	lifecycleAccess   sync.RWMutex
+	localRoutes       *localRouteSet
 
 	sharedRewrite *sharedRewrite
 
@@ -314,14 +317,6 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 	enableTCP := len(options.Network) == 0 || containsNetwork(options.Network, "tcp")
 	enableUDP := len(options.Network) == 0 || containsNetwork(options.Network, "udp")
 
-	var selfBypass *ECommon.SelfBypass
-	if localEnabled {
-		selfBypass, err = ECommon.NewSelfBypass()
-		if err != nil {
-			return nil, E.Cause(err, "prepare eBPF self-bypass sockets")
-		}
-	}
-
 	inbound := &Inbound{
 		ctx:                 ctx,
 		tunnel:              tunnel,
@@ -334,7 +329,6 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 		sharedDataPlane:     sharedDataPlane,
 		enableTCP:           enableTCP,
 		enableUDP:           enableUDP,
-		selfBypass:          selfBypass,
 		localDNSMode:        localDNSMode,
 		sharedDNSMode:       sharedDNSMode,
 		localIPv6:           localEnabled && enabledByDefault(options.Local.IPv6),
@@ -428,7 +422,7 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 	inbound.sharedBypassTags = sharedBypassTags
 	inbound.bypassSplit = bypassScopesSplit(localEnabled, sharedEnabled, localBypassTags, sharedBypassTags)
 	inbound.udpTimeout.Store(int64(resolveUDPTimeout(options.UDPTimeout)))
-	if err := inbound.compilePolicy(); err != nil {
+	if err := inbound.validatePolicy(); err != nil {
 		return nil, err
 	}
 	inbound.appliedStaticBypassPorts = slices.Clone(inbound.staticBypassPorts)
@@ -441,29 +435,18 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 	return inbound, nil
 }
 
-// compilePolicy builds the immutable compiled policy snapshot shared by every
-// eBPF data plane created for this inbound.
-func (i *Inbound) compilePolicy() error {
+// validatePolicy checks limits before attempting to start or update a backend.
+func (i *Inbound) validatePolicy() error {
 	i.policyAccess.Lock()
 	defer i.policyAccess.Unlock()
-	return i.compilePolicyLocked()
+	return i.validatePolicyLocked()
 }
 
-// policySnapshot returns the current compiled policy. Backends created after
-// start -- a shared interface that appears later -- must build from the live
-// snapshot rather than the one compiled at start, or a fake-ip range changed
-// by a reload would be missing from them.
-func (i *Inbound) policySnapshot() ECommon.CompiledPolicy {
-	i.policyAccess.RLock()
-	defer i.policyAccess.RUnlock()
-	return i.compiledPolicy
-}
-
-// compilePolicyLocked expects policyAccess to be held for writing.
-func (i *Inbound) compilePolicyLocked() error {
+// validatePolicyLocked expects policyAccess to be held for writing.
+func (i *Inbound) validatePolicyLocked() error {
 	localPolicy := i.localPolicy
 	localPolicy.EnableBypassCIDR = true
-	policy, err := ECommon.CompilePolicy(ECommon.PolicyConfig{
+	_, err := ECommon.CompilePolicy(ECommon.PolicyConfig{
 		EnableTCP:           i.enableTCP,
 		EnableUDP:           i.enableUDP,
 		Local:               localPolicy,
@@ -485,7 +468,6 @@ func (i *Inbound) compilePolicyLocked() error {
 	if err != nil {
 		return E.Cause(err, "compile eBPF policy")
 	}
-	i.compiledPolicy = policy
 	return nil
 }
 
@@ -511,33 +493,41 @@ func joinStringList(values []string) string {
 	return strings.Join(values, ", ")
 }
 
+var tcPurgeOnce sync.Once
+
 func (i *Inbound) start() error {
 	// Before anything attaches: a previous run that died without detaching left
 	// its classic filters behind, and an orphan on an interface this run does
 	// not attach to is never revisited. Once per process, not per inbound.
-	tcPurgeOnce.Do(purgeStaleTCFilters)
-	if i.localEnabled && i.androidUIDOptions != nil {
-		if err := i.resolveAndroidUIDPolicy(); err != nil {
-			return E.Cause(err, "resolve Android UID policy")
+	tcPurgeOnce.Do(func() {
+		if err := EBPFRuntime.PurgeStaleTCFilters(); err != nil {
+			log.Debugln("[EBPF] reclaim stale TC filters: %v", err)
+		}
+	})
+	if i.localCgroupEnabled() {
+		if err := i.startCgroupSelfBypass(); err != nil {
+			return err
 		}
 	}
-	if i.selfBypass != nil {
-		if err := i.selfBypass.Prepare(); err != nil {
-			return E.Cause(err, "prepare eBPF self-bypass sockets")
+	if i.localTCEnabled() {
+		if err := i.startTCSelfBypass(); err != nil {
+			return err
 		}
-		selfBypass := i.selfBypass
-		i.unregisterSocketProtect = dialer.RegisterSocketProtectFunc(func(_ context.Context, network, address string, rawConn syscall.RawConn) error {
-			return selfBypass.RegisterSocket(rawConn)
+		i.startProcessTracker()
+	}
+	tcBypass, cgroupBypass := i.tcSelfBypass, i.cgroupSelfBypass
+	if tcBypass != nil || cgroupBypass != nil {
+		i.unregisterSocketProtect = dialer.RegisterSocketProtectFunc(func(_ context.Context, _, _ string, rawConn syscall.RawConn) error {
+			var cgroupErr, tcErr error
+			if cgroupBypass != nil {
+				_, cgroupErr = cgroupBypass.RegisterSocket(rawConn)
+			}
+			if tcBypass != nil {
+				_, tcErr = tcBypass.RegisterSocket(rawConn)
+			}
+			return E.Errors(cgroupErr, tcErr)
 		})
 		i.protectRegistered = true
-	}
-	if i.localEnabled {
-		if err := i.startSelfBypass(); err != nil {
-			log.Debugln("[EBPF] cgroup socket tracking unavailable; using socket-cookie registration: %s", err.Error())
-		}
-	}
-	if i.localEnabled {
-		i.startProcessTracker()
 	}
 	defaultInterface := i.currentDefaultInterfaceName()
 	hostAddresses := i.hostAddresses()
@@ -563,12 +553,13 @@ func (i *Inbound) start() error {
 	}
 	if localTCEnabled || sharedSocketAssignEnabled {
 		var err error
-		i.tcNamespace, err = NewTCNamespace()
+		i.tcFlowWake = make(chan struct{}, 1)
+		i.tcNamespace, err = EBPFRuntime.NewTCNamespace()
 		if err != nil {
 			return E.Cause(err, "create TC socket namespace")
 		}
-		err = i.tcListeners.start(i.enableTCP, i.enableUDP, true, i.localIPv6 || i.sharedIPv6, func(network string, ipv6 bool, port uint16) (current *internalListener, err error) {
-			err = i.tcNamespace.with(func() error {
+		err = i.tcListeners.start(i.enableTCP, i.enableUDP, true, localTCEnabled && i.localIPv6 || sharedSocketAssignEnabled && i.sharedIPv6, func(network string, ipv6 bool, port uint16) (current *internalListener, err error) {
+			err = i.tcNamespace.With(func() error {
 				var err error
 				current, err = newInternalListenerAt(i.socketControl(ipv6), network, ipv6, port, i, true)
 				return err
@@ -596,35 +587,37 @@ func (i *Inbound) start() error {
 			return E.Cause(err, "configure eBPF redirect routes")
 		}
 	}
-	var backend *ECommon.TCBackend
-	var dataPlane *tcDataPlane
+	var backend *MEBPF.TCBackend
 	if localTCEnabled || sharedSocketAssignEnabled {
-		backendConfig := ECommon.TCConfig{
-			ListenerPort:       i.tcListeners.selectedPort(),
-			Isolated:           true,
-			AssignmentCapacity: max(i.localStateCapacity, i.sharedStateCapacity),
-			EnableLocal:        localTCEnabled,
-			EnableShared:       sharedSocketAssignEnabled,
-			EnableIPv4:         true,
-			EnableLocalIPv6:    i.localIPv6,
-			EnableSharedIPv6:   i.sharedIPv6,
-			EnableTCP:          i.enableTCP,
-			EnableUDP:          i.enableUDP,
-			Policy:             i.policySnapshot(),
-			TrackProcess:       i.processTracker != nil,
-			FakeIPICMPReply:    i.fakeIPICMPReply,
+		policy, err := i.compileTCPolicy()
+		if err != nil {
+			return E.Cause(err, "compile TC eBPF policy")
 		}
-		if i.selfBypass != nil {
-			backendConfig.SelfBypassMap = i.selfBypass.Map()
+		backendConfig := MEBPF.TCConfig{
+			ListenerPort:          i.tcListeners.selectedPort(),
+			AssignmentCapacity:    max(i.localStateCapacity, i.sharedStateCapacity),
+			EnableLocal:           localTCEnabled,
+			EnableShared:          sharedSocketAssignEnabled,
+			EnableIPv4:            true,
+			EnableLocalIPv6:       localTCEnabled && i.localIPv6,
+			EnableSharedIPv6:      sharedSocketAssignEnabled && i.sharedIPv6,
+			EnableTCP:             i.enableTCP,
+			EnableUDP:             i.enableUDP,
+			Policy:                policy,
+			SelfBypass:            i.tcSelfBypass,
+			TrackProcess:          i.processTracker != nil,
+			ICMPEchoReply:         i.fakeIPICMPReply,
+			ICMPEchoReplyExplicit: true,
 		}
-		var err error
-		backend, err = ECommon.PrepareTC(backendConfig)
+		backend, err = MEBPF.PrepareTC(backendConfig)
 		if err != nil && i.processTracker != nil {
 			trackingErr := err
-			_ = i.processTracker.Close()
+			if closeErr := i.processTracker.Close(); closeErr != nil {
+				return E.Errors(trackingErr, closeErr)
+			}
 			i.processTracker = nil
 			backendConfig.TrackProcess = false
-			backend, err = ECommon.PrepareTC(backendConfig)
+			backend, err = MEBPF.PrepareTC(backendConfig)
 			if err == nil {
 				log.Debugln("[EBPF] cgroup process tracking unavailable; using userspace process search: %s", trackingErr.Error())
 			}
@@ -632,26 +625,24 @@ func (i *Inbound) start() error {
 		if err != nil {
 			return err
 		}
-		backend, err = registerTCTCPListenersOrDirect(
-			backend,
-			i.tcListeners.registerTCTCPListeners,
-			func() (*ECommon.TCBackend, error) { return ECommon.PrepareTCDirectTCP(backendConfig) },
-		)
-		if err != nil {
+		if err = i.tcListeners.registerTCTCPListeners(backend); err != nil {
+			i.setTCDataPlane(EBPFRuntime.NewUnstartedTCRuntime(backend))
 			return err
 		}
-		tcIPv6Enabled := localTCEnabled && i.localIPv6 || sharedSocketAssignEnabled && i.sharedIPv6
-		dataPlane, err = startTCDataPlane(
-			backend,
-			localTCEnabled,
-			tcIPv6Enabled,
-			localInterface,
-			tcSharedInterfaces,
-			hostAddresses,
-			len(i.sharedIncludeMAC)+len(i.sharedExcludeMAC) > 0,
-			i.tcPriority,
-			i.tcNamespace,
-		)
+		if err = i.tcListeners.registerTCUDPListeners(backend); err != nil {
+			i.setTCDataPlane(EBPFRuntime.NewUnstartedTCRuntime(backend))
+			return err
+		}
+		dataPlane, err := EBPFRuntime.NewTCRuntime(EBPFRuntime.TCRuntimeConfig{
+			Backend:               backend,
+			Namespace:             i.tcNamespace,
+			IPv6Enabled:           localTCEnabled && i.localIPv6 || sharedSocketAssignEnabled && i.sharedIPv6,
+			LocalInterface:        localInterface,
+			SharedInterfaces:      tcSharedInterfaces,
+			HostAddresses:         hostAddresses,
+			SharedSourceMACPolicy: len(i.sharedIncludeMAC)+len(i.sharedExcludeMAC) > 0,
+			Priority:              i.tcPriority,
+		})
 		i.setTCDataPlane(dataPlane)
 		if err != nil {
 			return err
@@ -661,7 +652,7 @@ func (i *Inbound) start() error {
 		return E.Cause(err, "initialize TC eBPF bypass_rule_set")
 	}
 	if sharedRewriteEnabled {
-		i.sharedRewrite = newSharedRewrite(i, i.sharedOptions)
+		i.sharedRewrite = newSharedRewrite(i)
 		if err := i.sharedRewrite.Start(sharedInterfaces, hostAddresses); err != nil {
 			return err
 		}
@@ -703,12 +694,12 @@ func (i *Inbound) start() error {
 	} else if i.enableUDP {
 		network = "udp"
 	}
-	i.logInboundReady(network, defaultInterface, localInterface, sharedInterfaces, dataPlane)
+	i.logInboundReady(network, defaultInterface, localInterface, sharedInterfaces)
 	return nil
 }
 
-func (i *Inbound) logInboundReady(network, defaultInterface, localInterface string, sharedInterfaces []string, dataPlane *tcDataPlane) {
-	if dataPlane == nil && i.sharedRewrite == nil {
+func (i *Inbound) logInboundReady(network, defaultInterface, localInterface string, sharedInterfaces []string) {
+	if i.tcBackend() == nil && i.sharedRewrite == nil {
 		cgroupBackend := i.cgroupBackendInstance()
 		log.Infoln("[EBPF] cgroup active: mode=%s, network=%s, cgroup=%s, ipv6=%v, listeners=[%s], self_bypass=%s, process_tracking=%s, local_uid_include=%s, local_uid_exclude=%s",
 			i.mode,
@@ -750,13 +741,13 @@ func (i *Inbound) logInboundReady(network, defaultInterface, localInterface stri
 }
 
 func (i *Inbound) selfBypassMode() string {
-	if !i.localEnabled || i.selfBypass == nil {
-		return "none"
+	if i.cgroupSelfBypass != nil {
+		return i.cgroupSelfBypass.Diagnostics().DecisionBackend
 	}
-	if i.selfBypassCgroup {
-		return "cgroup_socket_cookie"
+	if i.tcSelfBypass != nil {
+		return i.tcSelfBypass.Diagnostics().DecisionBackend
 	}
-	return "userspace_socket_cookie"
+	return "none"
 }
 
 func (i *Inbound) processTrackingMode() string {
@@ -769,64 +760,61 @@ func (i *Inbound) processTrackingMode() string {
 	return "userspace"
 }
 
-func (i *Inbound) startSelfBypass() error {
-	if i.selfBypass == nil || i.selfBypassCgroup {
-		return nil
-	}
-	if err := i.selfBypass.AttachCgroup(ECommon.SelfBypassCgroupConfig{
-		EnableTCP:  i.enableTCP,
-		EnableUDP:  i.enableUDP,
-		EnableIPv6: i.localIPv6,
-	}); err != nil {
+func (i *Inbound) startTCSelfBypass() error {
+	bypass, err := MEBPF.NewSelfBypass()
+	if err != nil {
 		return err
 	}
-	i.selfBypassCgroup = true
+	i.tcSelfBypass = bypass
+	if err = bypass.Prepare(); err != nil {
+		return E.Cause(err, "prepare TC eBPF self-bypass sockets")
+	}
+	if err = bypass.AttachCgroup(MEBPF.SelfBypassCgroupConfig{
+		EnableTCP: i.enableTCP, EnableUDP: i.enableUDP, EnableIPv6: i.localIPv6,
+		EnableSocketStorage: true,
+	}); err != nil {
+		log.Debugln("[EBPF] cgroup socket tracking unavailable; using socket-cookie registration: %s", err)
+	}
 	return nil
 }
 
 func (i *Inbound) startProcessTracker() {
-	if i.processTracker != nil {
-		return
-	}
-	var metadataMap *CiliumEBPF.Map
-	if i.selfBypass != nil {
-		metadataMap = i.selfBypass.Map()
-	}
-	tracker, err := ECommon.AttachProcessTracker(ECommon.ProcessTrackerConfig{
-		EnableTCP:   i.enableTCP,
-		EnableUDP:   i.enableUDP,
-		EnableIPv6:  i.localIPv6,
-		LocalPolicy: i.localPolicy,
-		MetadataMap: metadataMap,
+	defaultAction, uid := cgroupUIDDecisions(i.localPolicy)
+	tracker, err := MEBPF.AttachProcessTracker(MEBPF.ProcessTrackerConfig{
+		EnableTCP: i.enableTCP, EnableUDP: i.enableUDP, EnableIPv6: i.localIPv6,
+		UIDDecisions: uid, Default: defaultAction, SelfBypass: i.tcSelfBypass,
 	})
 	if err != nil {
-		log.Debugln("[EBPF] cgroup process tracking unavailable; using userspace process search: %s", err.Error())
+		log.Debugln("[EBPF] cgroup process tracking unavailable; using userspace process search: %s", err)
 		return
 	}
 	i.processTracker = tracker
 }
 
-func (i *Inbound) setTCDataPlane(dataPlane *tcDataPlane) {
+func (i *Inbound) setTCDataPlane(dataPlane EBPFRuntime.TCRuntime) {
 	i.tcDataPlaneAccess.Lock()
 	i.tcDataPlane = dataPlane
+	if dataPlane != nil {
+		i.tcBackendRef.Store(dataPlane.Backend())
+	} else {
+		i.tcBackendRef.Store(nil)
+	}
 	i.tcDataPlaneAccess.Unlock()
 }
 
-func (i *Inbound) takeTCDataPlane() *tcDataPlane {
+func (i *Inbound) takeTCDataPlane() EBPFRuntime.TCRuntime {
 	i.tcDataPlaneAccess.Lock()
 	dataPlane := i.tcDataPlane
 	i.tcDataPlane = nil
+	i.tcBackendRef.Store(nil)
 	i.tcDataPlaneAccess.Unlock()
 	return dataPlane
 }
 
-func (i *Inbound) tcBackend() *ECommon.TCBackend {
-	i.tcDataPlaneAccess.RLock()
-	defer i.tcDataPlaneAccess.RUnlock()
-	if i.tcDataPlane == nil {
-		return nil
-	}
-	return i.tcDataPlane.backend
+// TC reconciliation does not replace the maps. Publish the backend once per
+// runtime so TCP/UDP traffic never takes either topology lock to find it.
+func (i *Inbound) tcBackend() *MEBPF.TCBackend {
+	return i.tcBackendRef.Load()
 }
 
 func (i *Inbound) reconcileTCDataPlane(localInterface string, sharedInterfaces []string, hostAddresses []netip.Addr) error {
@@ -835,55 +823,26 @@ func (i *Inbound) reconcileTCDataPlane(localInterface string, sharedInterfaces [
 	if i.tcDataPlane == nil {
 		return nil
 	}
-	return i.tcDataPlane.reconcile(localInterface, sharedInterfaces, hostAddresses)
+	return i.tcDataPlane.Reconcile(localInterface, sharedInterfaces, hostAddresses)
 }
 
-func (i *Inbound) cgroupBackendInstance() *ECommon.CgroupBackend {
-	i.cgroupBackendAccess.RLock()
-	defer i.cgroupBackendAccess.RUnlock()
-	return i.cgroupBackend
+func (i *Inbound) cgroupBackendInstance() *cgroupBackend {
+	return i.cgroupBackend.Load()
 }
 
-func (i *Inbound) setCgroupBackend(backend *ECommon.CgroupBackend) {
-	i.cgroupBackendAccess.Lock()
-	i.cgroupBackend = backend
-	i.cgroupBackendAccess.Unlock()
+func (i *Inbound) setCgroupBackend(backend *cgroupBackend) {
+	i.cgroupBackend.Store(backend)
 }
 
-func (i *Inbound) takeCgroupBackend() *ECommon.CgroupBackend {
-	i.cgroupBackendAccess.Lock()
-	backend := i.cgroupBackend
-	i.cgroupBackend = nil
-	i.cgroupBackendAccess.Unlock()
-	return backend
-}
-
-func (i *Inbound) prepareCgroupBackend() error {
-	backendConfig := ECommon.CgroupConfig{
-		Path:          i.cgroupPath,
-		EnableTCP:     i.enableTCP,
-		EnableUDP:     i.enableUDP,
-		EnableIPv6:    i.cgroupIPv6Enabled(),
-		RedirectIPv4:  i.redirectIPv4Prefix,
-		RedirectIPv6:  i.redirectIPv6Prefix,
-		MapCapacity:   i.cgroupMapCapacity(),
-		UDPTimeout:    i.udpTimeoutValue(),
-		Policy:        i.policySnapshot(),
-		SelfBypassMap: i.selfBypass.Map(),
-	}
-	backend, err := ECommon.PrepareCgroup(backendConfig)
-	if err != nil {
-		return err
-	}
-	i.setCgroupBackend(backend)
-	return nil
+func (i *Inbound) takeCgroupBackend() *cgroupBackend {
+	return i.cgroupBackend.Swap(nil)
 }
 
 // cgroupMapCapacity honours the legacy local.state-capacity knob: every
 // redirect and flow map is sized to it. The default layout is used when the
 // knob is unset.
-func (i *Inbound) cgroupMapCapacity() ECommon.CgroupMapCapacity {
-	capacity := ECommon.DefaultCgroupMapCapacity()
+func (i *Inbound) cgroupMapCapacity() MEBPF.CgroupMapCapacity {
+	capacity := MEBPF.DefaultCgroupMapCapacity()
 	if i.localStateCapacity == 0 {
 		return capacity
 	}
@@ -897,8 +856,8 @@ func (i *Inbound) cgroupMapCapacity() ECommon.CgroupMapCapacity {
 
 // sharedMapCapacity honours the legacy shared.state-capacity knob for the
 // shared packet-rewrite flow tables.
-func (i *Inbound) sharedMapCapacity() ECommon.SharedNetworkMapCapacities {
-	capacity := ECommon.DefaultSharedNetworkMapCapacities()
+func (i *Inbound) sharedMapCapacity() MEBPF.SharedPacketRewriteMapCapacity {
+	capacity := MEBPF.DefaultSharedPacketRewriteMapCapacity()
 	if i.sharedStateCapacity != 0 {
 		capacity.Proxy = i.sharedStateCapacity
 		capacity.Bypass = i.sharedStateCapacity
@@ -923,13 +882,6 @@ func (i *Inbound) Close() error {
 		i.stopUDPRecoveryCleanup()
 		i.stopDatapathReporter()
 		i.stopDNSRelays()
-		if i.protectRegistered {
-			if i.unregisterSocketProtect != nil {
-				i.unregisterSocketProtect()
-			}
-			i.unregisterSocketProtect = nil
-			i.protectRegistered = false
-		}
 		i.stopFakeIPTracking()
 		i.stopBypassRuleSets()
 		i.bypassPublisher.Close()
@@ -943,7 +895,10 @@ func (i *Inbound) Close() error {
 		}
 	}
 	dataPlane := i.takeTCDataPlane()
-	disableErr := dataPlane.disable()
+	var disableErr error
+	if dataPlane != nil {
+		disableErr = dataPlane.Disable()
+	}
 	cgroupBackend := i.takeCgroupBackend()
 	var cgroupErr error
 	if cgroupBackend != nil {
@@ -957,8 +912,11 @@ func (i *Inbound) Close() error {
 	i.udpClientTable.expire(0, true)
 	i.lifecycleAccess.Unlock()
 	udpReplySocketErr := i.udpReplySockets.close()
-	dataPlaneErr := dataPlane.Close()
-	if !dataPlane.IsClosed() {
+	var dataPlaneErr error
+	if dataPlane != nil {
+		dataPlaneErr = dataPlane.Close()
+	}
+	if dataPlane != nil && !dataPlane.IsClosed() {
 		i.setTCDataPlane(dataPlane)
 	} else if i.tcNamespace != nil {
 		namespaceErr := i.tcNamespace.Close()
@@ -973,23 +931,34 @@ func (i *Inbound) Close() error {
 	} else {
 		routeErr = i.removeLocalRoutes()
 	}
-	var processTrackerErr, selfBypassErr error
+	var processTrackerErr, selfBypassErr, cgroupBypassErr error
 	// Backends can still use process metadata/self-bypass until detach succeeds.
 	if !i.hasDataPlaneOwners() {
+		if i.protectRegistered {
+			i.unregisterSocketProtect()
+			i.unregisterSocketProtect = nil
+			i.protectRegistered = false
+		}
+		if i.cgroupSelfBypass != nil {
+			cgroupBypassErr = i.cgroupSelfBypass.Close()
+			if i.cgroupSelfBypass.IsClosed() {
+				i.cgroupSelfBypass = nil
+			}
+		}
 		if i.processTracker != nil {
 			processTrackerErr = i.processTracker.Close()
 			if i.processTracker.IsClosed() {
 				i.processTracker = nil
 			}
 		}
-		if i.processTracker == nil && i.selfBypass != nil {
-			selfBypassErr = i.selfBypass.Close()
-			if i.selfBypass.IsClosed() {
-				i.selfBypass = nil
+		if i.processTracker == nil && i.tcSelfBypass != nil {
+			selfBypassErr = i.tcSelfBypass.Close()
+			if i.tcSelfBypass.IsClosed() {
+				i.tcSelfBypass = nil
 			}
 		}
 	}
-	closeErr := E.Errors(monitorErr, sharedRewriteErr, disableErr, listenerErr, udpReplySocketErr, dataPlaneErr, cgroupErr, routeErr, processTrackerErr, selfBypassErr)
+	closeErr := E.Errors(monitorErr, sharedRewriteErr, disableErr, listenerErr, udpReplySocketErr, dataPlaneErr, cgroupErr, routeErr, processTrackerErr, selfBypassErr, cgroupBypassErr)
 	if i.retainsResources() {
 		retainInbound(i)
 		return E.Errors(closeErr, E.New("eBPF inbound resources retained for cleanup retry"))

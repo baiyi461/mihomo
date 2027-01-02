@@ -5,7 +5,7 @@ package sing_ebpf
 import (
 	"strings"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -18,35 +18,35 @@ import (
 // older than 5.14 cannot lookup-and-delete a hash map, so the redirect sweeper
 // declines to run at all; a kernel without TCX falls back to clsact filters.
 // Both look identical to a healthy setup from the outside until state pressure
-// starts costing flows. ProbeKernel already knew all of this and had no callers.
+// starts costing flows. Probe the same backend that serves traffic.
 //
 // Runs on its own goroutine: the probe loads and unloads throwaway programs,
 // and startup should not wait on that.
 func (i *Inbound) reportKernelCapabilities() {
-	options := ECommon.KernelProbeOptions{
+	options := MEBPF.KernelProbeOptions{
 		Mode:                i.kernelProbeMode(),
 		Network:             i.networkNames(),
 		InterfaceNames:      append([]string(nil), i.sharedOptions.Interface...),
 		EnableIPv6:          i.localIPv6 || i.sharedIPv6,
 		NeedLPMPolicy:       i.needsLPMPolicy(),
 		NeedProcessTracking: i.processTracker != nil,
-		FakeIPICMPReply:     i.fakeIPICMPReply,
+		ICMPEchoReply:       i.fakeIPICMPReply,
 	}
 	if i.localEnabled {
-		options.LocalDataPlane = ECommon.KernelProbeDataPlane(i.localDataPlane)
+		options.LocalDataPlane = MEBPF.KernelProbeDataPlane(i.localDataPlane)
 	}
 	if i.sharedEnabled {
-		options.SharedDataPlane = ECommon.KernelProbeDataPlane(i.sharedDataPlane)
+		options.SharedDataPlane = MEBPF.KernelProbeDataPlane(i.sharedDataPlane)
 	}
 	go func() {
-		report, err := ECommon.ProbeKernel(options)
+		report, err := MEBPF.ProbeKernel(options)
 		if err != nil {
 			log.Debugln("[EBPF] kernel capability probe skipped: %s", err)
 			return
 		}
 		var degraded []string
 		for _, finding := range report.Findings {
-			if finding.Status == ECommon.KernelProbePass {
+			if finding.Status == MEBPF.KernelProbePass {
 				continue
 			}
 			// A required failure would already have stopped the inbound from
@@ -66,14 +66,14 @@ func (i *Inbound) reportKernelCapabilities() {
 	}()
 }
 
-func (i *Inbound) kernelProbeMode() ECommon.KernelProbeMode {
+func (i *Inbound) kernelProbeMode() MEBPF.KernelProbeMode {
 	switch {
 	case i.localEnabled && i.sharedEnabled:
-		return ECommon.KernelProbeModeAll
+		return MEBPF.KernelProbeModeAll
 	case i.sharedEnabled:
-		return ECommon.KernelProbeModeShared
+		return MEBPF.KernelProbeModeShared
 	default:
-		return ECommon.KernelProbeModeLocal
+		return MEBPF.KernelProbeModeLocal
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -206,35 +207,75 @@ func (a *lockedTrackingAllocator) returnsOf(buffer []byte) int {
 	return count
 }
 
-func TestRejectedUDPDNSRelayReturnsPayloadWithoutRetainingClient(t *testing.T) {
+func TestRejectedUDPDNSRelayDoesNotReenterLifecycleLock(t *testing.T) {
 	original := pool.DefaultAllocator
 	tracker := &lockedTrackingAllocator{Allocator: original}
 	pool.DefaultAllocator = tracker
 	defer func() { pool.DefaultAllocator = original }()
 
 	limiter := newDNSRelayLimiterWithLimits(context.Background(), 1, 1, 1)
-	release := make(chan struct{})
-	if !limiter.startUDP(nil, nil, func(context.Context) { <-release }) {
+	defer limiter.close()
+	if !limiter.startUDP(nil, nil, func(ctx context.Context) { <-ctx.Done() }) {
 		t.Fatal("failed to occupy relay slot")
 	}
 	inbound := &Inbound{dnsRelays: limiter}
-	clientState := &udpClientState{}
-	payload := make([]byte, 64)
-	inbound.startUDPDNSRelay(
-		payload,
-		netip.MustParseAddrPort("192.0.2.1:53000"),
-		clientState,
-		netip.MustParseAddrPort("1.1.1.1:53"),
-	)
-	if got := tracker.returnsOf(payload); got != 1 {
-		t.Fatalf("rejected payload returned %d times, want 1", got)
+	shared := &sharedRewrite{inbound: inbound}
+	localState, sharedState := new(udpClientState), new(sharedUDPClientState)
+	client := netip.MustParseAddrPort("192.0.2.1:53000")
+	dest := netip.MustParseAddrPort("192.0.2.53:53")
+	for _, tt := range []struct {
+		name     string
+		lock     *sync.RWMutex
+		activity *udpActivity
+		refuse   func([]byte)
+	}{
+		{"local", &inbound.lifecycleAccess, &localState.activity, func(data []byte) {
+			inbound.startUDPDNSRelay(data, client, localState, dest)
+		}},
+		{"shared", &shared.lifecycleAccess, &sharedState.activity, func(data []byte) {
+			shared.startUDPDNSRelay(data, client, sharedState, dest)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			query := new(D.Msg).SetQuestion("example.com.", D.TypeA)
+			payload, err := query.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.lock.RLock() // The packet reader owns this lock.
+			writerDone := make(chan struct{})
+			go func() {
+				tt.lock.Lock()
+				tt.lock.Unlock()
+				close(writerDone)
+			}()
+			for tt.lock.TryRLock() {
+				tt.lock.RUnlock()
+				runtime.Gosched()
+			}
+			done := make(chan struct{})
+			go func() {
+				tt.refuse(payload)
+				close(done)
+			}()
+			select {
+			case <-done:
+				tt.lock.RUnlock()
+				<-writerDone
+			case <-time.After(time.Second):
+				tt.lock.RUnlock()
+				<-writerDone
+				<-done
+				t.Fatal("DNS refusal waited on the pending lifecycle writer")
+			}
+			if got := tracker.returnsOf(payload); got != 1 {
+				t.Fatalf("rejected payload returned %d times, want 1", got)
+			}
+			if pending := tt.activity.pending.Load(); pending != 0 {
+				t.Fatalf("rejected relay retained client state: pending=%d", pending)
+			}
+		})
 	}
-	if pending := clientState.activity.pending.Load(); pending != 0 {
-		t.Fatalf("rejected relay retained client state: pending=%d", pending)
-	}
-
-	close(release)
-	limiter.close()
 }
 
 func TestTCPDNSCloseUnblocksIdleReader(t *testing.T) {

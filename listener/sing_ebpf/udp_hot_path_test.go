@@ -3,13 +3,37 @@
 package sing_ebpf
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"testing"
 
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	"github.com/metacubex/mihomo/common/pool"
 	C "github.com/metacubex/mihomo/constant"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestPacketDestinationsFromOOB(t *testing.T) {
+	var pktinfo [unix.SizeofInet4Pktinfo]byte
+	copy(pktinfo[8:], []byte{127, 128, 0, 9})
+	var original [unix.SizeofSockaddrInet4]byte
+	binary.BigEndian.PutUint16(original[2:4], 443)
+	copy(original[4:], []byte{198, 51, 100, 10})
+	oob := appendCmsg(make([]byte, 0, 128), unix.IPPROTO_IP, unix.IP_PKTINFO, pktinfo[:])
+	oob = appendCmsg(oob, unix.SOL_IP, unix.IP_RECVORIGDSTADDR, original[:])
+
+	packet, destination, err := packetDestinationsFromOOB(oob)
+	if err != nil || packet != netip.MustParseAddr("127.128.0.9") || destination != netip.MustParseAddrPort("198.51.100.10:443") {
+		t.Fatalf("packet=%v destination=%v err=%v", packet, destination, err)
+	}
+	for _, truncated := range [][]byte{oob[:unix.SizeofCmsghdr-1], oob[:len(oob)-1]} {
+		if _, _, err = packetDestinationsFromOOB(truncated); err == nil {
+			t.Fatal("truncated control message was accepted")
+		}
+	}
+}
 
 // The tunnel keys its NAT table on LocalAddr().String(), so the address has to
 // be stable per client -- and building it once per client rather than per
@@ -54,23 +78,27 @@ func TestHasDirectBindingTracksValidatedFlowsOnly(t *testing.T) {
 	destination := netip.MustParseAddrPort("198.51.100.10:443")
 	alias := netip.MustParseAddrPort("198.51.100.11:443")
 
-	if bound, _ := table.hasDirectBinding(client, destination); bound {
+	if _, bound, _ := table.directBinding(client, destination); bound {
 		t.Fatal("unknown client must not have a binding")
 	}
-	table.setDirectBinding(client, destination, nil, 42, false, nil)
-	if bound, _ := table.hasDirectBinding(client, destination); !bound {
-		t.Fatal("expected the validated flow to be cached")
+	table.setDirectBindingState(client, destination, true, nil, MEBPF.TCReturnHandle{})
+	if _, bound, shared := table.directBinding(client, destination); !bound || !shared {
+		t.Fatalf("expected the validated flow and its selecting role to be cached: bound=%v shared=%v", bound, shared)
 	}
-	if bound, _ := table.hasDirectBinding(client, alias); bound {
+	if _, bound, _ := table.directBinding(client, alias); bound {
 		t.Fatal("a destination that was never validated must not be cached")
 	}
 
 	state, _ := table.load(client)
-	if !table.setDirectReplyBinding(client, state, alias) {
+	if !table.setDirectReplyBinding(client, state, alias, MEBPF.TCReturnHandle{}) {
 		t.Fatal("reply alias was rejected")
 	}
-	if bound, _ := table.hasDirectBinding(client, alias); bound {
+	if _, bound, _ := table.directBinding(client, alias); bound {
 		t.Fatal("a reply alias must not count as a validated flow")
+	}
+	table.setDirectBindingState(client, alias, false, nil, MEBPF.TCReturnHandle{})
+	if _, bound, shared := table.directBinding(client, alias); !bound || shared {
+		t.Fatalf("expected the validated local flow to replace the alias: bound=%v shared=%v", bound, shared)
 	}
 
 	binding, loaded, cgroup := state.replyBinding(destination)
@@ -79,7 +107,7 @@ func TestHasDirectBindingTracksValidatedFlowsOnly(t *testing.T) {
 	}
 
 	table.delete(client, state)
-	if bound, _ := table.hasDirectBinding(client, destination); bound {
+	if _, bound, _ := table.directBinding(client, destination); bound {
 		t.Fatal("a deleted client must not keep its bindings")
 	}
 }
@@ -122,14 +150,14 @@ func TestReplyBindingReportsCgroupDataPlane(t *testing.T) {
 	client := netip.MustParseAddrPort("192.0.2.10:40000")
 	destination := netip.MustParseAddrPort("198.51.100.10:443")
 	redirect := netip.MustParseAddr("127.128.0.10")
-	table.setCgroupBinding(client, ECommon.OriginalDestination{Destination: destination}, redirect)
+	table.setCgroupBindingState(client, ECommon.OriginalDestination{Destination: destination}, redirect)
 
 	state, _ := table.load(client)
 	binding, loaded, cgroup := state.replyBinding(destination)
 	if !loaded || !cgroup || binding.redirectAddress != redirect || len(binding.packetInfo) == 0 {
 		t.Fatalf("unexpected cgroup reply binding: loaded=%v cgroup=%v binding=%+v", loaded, cgroup, binding)
 	}
-	if bound, _ := table.hasDirectBinding(client, destination); bound {
+	if _, bound, _ := table.directBinding(client, destination); bound {
 		t.Fatal("a cgroup client must not take the TC fast path")
 	}
 }
@@ -166,24 +194,5 @@ func TestDNSHijackFollowsTheRoleThatSelectedTheFlow(t *testing.T) {
 				t.Fatal("a non-DNS port was hijacked")
 			}
 		})
-	}
-}
-
-// The role has to survive past the first packet: the assignment that carries it
-// is only read while the flow has no binding yet.
-func TestDirectBindingRemembersTheSelectingRole(t *testing.T) {
-	var table udpClientTable
-	client := netip.MustParseAddrPort("192.0.2.10:40000")
-	shared := netip.MustParseAddrPort("10.0.0.1:53")
-	local := netip.MustParseAddrPort("10.0.0.2:53")
-
-	table.setDirectBinding(client, shared, nil, 1, true, nil)
-	table.setDirectBinding(client, local, nil, 2, false, nil)
-
-	if bound, sharedPath := table.hasDirectBinding(client, shared); !bound || !sharedPath {
-		t.Fatalf("shared flow: bound=%v sharedPath=%v", bound, sharedPath)
-	}
-	if bound, sharedPath := table.hasDirectBinding(client, local); !bound || sharedPath {
-		t.Fatalf("local flow: bound=%v sharedPath=%v", bound, sharedPath)
 	}
 }

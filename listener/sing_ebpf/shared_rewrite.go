@@ -4,22 +4,18 @@ package sing_ebpf
 
 import (
 	"context"
-	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/mihomo/adapter/inbound"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
+	EBPFRuntime "github.com/metacubex/mihomo-ebpf/runtime"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
-	N "github.com/metacubex/mihomo/common/net"
-	C "github.com/metacubex/mihomo/constant"
-	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
 
 	E "github.com/metacubex/sing/common/exceptions"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -37,121 +33,110 @@ const (
 
 type sharedRewrite struct {
 	inbound              *Inbound
-	interfaces           []string
-	sharedBackend        *ECommon.SharedNetworkBackend
-	dataPlane            *sharedRewriteDataPlane
+	sharedBackend        atomic.Pointer[MEBPF.SharedPacketRewriteBackend]
+	dataPlane            EBPFRuntime.SharedPacketRewriteRuntime
 	listeners            internalListenerSet
 	sharedUDPClientTable sharedUDPClientTable
 	udpWarnings          udpWarningLimiters
 	tcpWarnings          warningLimiter
-	mapCapacity          ECommon.SharedNetworkMapCapacities
+	mapCapacity          MEBPF.SharedPacketRewriteMapCapacity
 	janitorWarnings      warningLimiter
-	janitorAccess        sync.Mutex
 	janitorCancel        context.CancelFunc
 	janitorDone          chan struct{}
-	tcPriority           uint16
 	lifecycleAccess      sync.RWMutex
-	backendAccess        sync.RWMutex
+	maintenanceAccess    sync.Mutex
+	maintenance          ECommon.MapMaintenance
 }
 
-func newSharedRewrite(inbound *Inbound, options LC.EBPFShared) *sharedRewrite {
-	mapCapacity := effectiveSharedNetworkMapCapacity(
-		inbound.sharedMapCapacity(),
-		len(inbound.sharedBypassTags) > 0 || len(inbound.staticBypassCIDR) > 0 ||
-			len(inbound.staticBypassRuleSetTags) > 0 || len(inbound.staticBypassPorts) > 0 ||
-			len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
-			len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0,
-	)
-	return &sharedRewrite{
-		inbound:     inbound,
-		interfaces:  append([]string(nil), options.Interface...),
-		mapCapacity: mapCapacity,
-		tcPriority:  inbound.tcPriority,
+func newSharedRewrite(inbound *Inbound) *sharedRewrite {
+	s := &sharedRewrite{inbound: inbound, mapCapacity: inbound.sharedMapCapacity()}
+	options := inbound.sharedOptions
+	if len(inbound.sharedBypassTags) == 0 && len(inbound.staticBypassCIDR) == 0 &&
+		len(inbound.staticBypassRuleSetTags) == 0 && len(inbound.staticBypassPorts) == 0 &&
+		len(options.IncludeSourceCIDR) == 0 && len(options.ExcludeSourceCIDR) == 0 &&
+		len(inbound.sharedIncludeMAC) == 0 && len(inbound.sharedExcludeMAC) == 0 && !inbound.sharedBypassPrivate {
+		s.mapCapacity.Bypass = 1
 	}
-}
-
-func effectiveSharedNetworkMapCapacity(
-	capacity ECommon.SharedNetworkMapCapacities,
-	bypassFlowCache bool,
-) ECommon.SharedNetworkMapCapacities {
-	if !bypassFlowCache {
-		capacity.Bypass = 1
-	}
-	return capacity
+	s.dataPlane = EBPFRuntime.NewSharedPacketRewriteRuntime(EBPFRuntime.SharedPacketRewriteRuntimeConfig{
+		Priority: inbound.tcPriority,
+		Hooks: EBPFRuntime.SharedPacketRewriteHooks{
+			PrepareBackend:     s.prepareBackend,
+			PurgeUserspaceFlow: s.purgeUDP,
+			WarnFlowPurge: func(interfaceName string, err error) {
+				s.janitorWarnings.warn(inbound.logWarn, "purge shared packet-rewrite state for ", interfaceName, ": ", err)
+			},
+		},
+	})
+	return s
 }
 
 func (s *sharedRewrite) Start(interfaceNames []string, hostAddresses []netip.Addr) error {
 	if err := s.startListeners(); err != nil {
 		return E.Errors(err, s.closeListeners())
 	}
-	s.dataPlane = newSharedRewriteDataPlane(s, s.tcPriority)
-	if err := s.dataPlane.reconcile(interfaceNames, hostAddresses); err != nil {
+	if err := s.reconcile(interfaceNames, hostAddresses); err != nil {
 		return E.Errors(err, s.Close())
 	}
 	if s.sharedBackendInstance() == nil {
 		log.Debugln("[EBPF] shared packet-rewrite waiting for downstream interfaces: interfaces=[%s]",
-			strings.Join(s.interfaces, ", "))
+			strings.Join(s.inbound.sharedOptions.Interface, ", "))
 	}
 	return nil
 }
 
-func (s *sharedRewrite) prepareBackend() (*ECommon.SharedNetworkBackend, error) {
-	s.inbound.bypassRuleSetAccess.Lock()
-	defer s.inbound.bypassRuleSetAccess.Unlock()
-	if s.inbound.bypassRuleSetNeedsRetry {
+// Reconcile serializes the topology change and its NAT purge with UDP
+// traffic, and publishes new maps atomically with respect to policy refresh.
+func (s *sharedRewrite) reconcile(interfaceNames []string, hostAddresses []netip.Addr) error {
+	s.lifecycleAccess.Lock()
+	defer s.lifecycleAccess.Unlock()
+	i := s.inbound
+	i.bypassRuleSetAccess.Lock()
+	err := s.dataPlane.Reconcile(interfaceNames, hostAddresses)
+	s.publishBackend(s.dataPlane.Backend())
+	i.bypassRuleSetAccess.Unlock()
+	if s.dataPlane.State().Enabled {
+		s.startFlowJanitor()
+	}
+	return err
+}
+
+// The runtime calls this synchronously while reconcile holds bypassRuleSetAccess.
+func (s *sharedRewrite) prepareBackend() (*MEBPF.SharedPacketRewriteBackend, error) {
+	i := s.inbound
+	if i.bypassRuleSetNeedsRetry {
 		return nil, E.New("shared bypass policy refresh pending")
 	}
-	redirectIPv6 := netip.Prefix{}
-	if s.inbound.sharedRewriteIPv6Enabled() {
-		redirectIPv6 = s.inbound.redirectIPv6Prefix
-	}
-	cgroupBackend := s.inbound.cgroupBackendInstance()
-	// The shared plane borrows the cgroup's bypass table while both scopes
-	// bypass the same rule sets, and keeps its own once they differ.
-	ownBypassCIDR := s.inbound.bypassSplit
-	backend, err := ECommon.PrepareSharedNetwork(cgroupBackend, ECommon.SharedNetworkConfig{
-		ListenerPort:    s.listeners.selectedPort(),
-		EnableTCP:       s.inbound.enableTCP,
-		EnableUDP:       s.inbound.enableUDP,
-		RedirectIPv4:    s.inbound.redirectIPv4Prefix,
-		RedirectIPv6:    redirectIPv6,
-		Policy:          s.inbound.policySnapshot(),
-		MapCapacity:     s.mapCapacity,
-		UDPTimeout:      s.inbound.udpTimeoutValue(),
-		FakeIPICMPReply: s.inbound.fakeIPICMPReply,
-		OwnBypassCIDR:   ownBypassCIDR,
-	})
+	policy, err := i.compileSharedRewritePolicy()
 	if err != nil {
 		return nil, err
 	}
-	if cgroupBackend != nil && !ownBypassCIDR {
-		ipv4Count, ipv6Count := cgroupBackend.BypassCIDRCount()
-		err = backend.SetBypassCIDRState(ipv4Count, ipv6Count)
-	} else {
-		_, err = backend.UpdateCompiledBypassCIDR(s.inbound.sharedBypassRuleSetPolicy)
+	redirectIPv6 := netip.Prefix{}
+	if i.sharedRewriteIPv6Enabled() {
+		redirectIPv6 = i.redirectIPv6Prefix
 	}
-	if err == nil {
-		s.setSharedBackend(backend)
-	}
-	if err != nil {
-		return nil, E.Errors(err, backend.Close())
-	}
-	return backend, nil
+	return MEBPF.PrepareSharedPacketRewrite(MEBPF.SharedPacketRewriteConfig{
+		ListenerPort:                  s.listeners.selectedPort(),
+		EnableTCP:                     i.enableTCP,
+		EnableUDP:                     i.enableUDP,
+		RedirectIPv4:                  i.redirectIPv4Prefix,
+		RedirectIPv6:                  redirectIPv6,
+		Policy:                        policy,
+		MapCapacity:                   s.mapCapacity,
+		UDPTimeout:                    i.udpTimeoutValue(),
+		MandatoryIPv4:                 i.fakeIPIPv4Prefix,
+		ICMPEchoReply:                 i.fakeIPICMPReply,
+		ICMPEchoReplyExplicit:         true,
+		PortInterceptSpecialAddresses: true,
+	})
 }
 
-func (s *sharedRewrite) sharedRewriteReadyLocked(attachments []string) {
-	s.startFlowJanitor()
-	log.Debugln("[EBPF] shared packet-rewrite active: attachments=[%s], redirect_listener_port=%d, dns_mode=%s, ipv6=%v, bypass_private_address=%v, source_cidr={include:%d, exclude:%d}, source_mac={include:%d, exclude:%d}",
-		strings.Join(attachments, ", "),
-		s.listeners.selectedPort(),
-		s.inbound.sharedDNSMode,
-		s.inbound.sharedRewriteIPv6Enabled(),
-		s.inbound.sharedBypassPrivate,
-		len(s.inbound.sharedOptions.IncludeSourceCIDR),
-		len(s.inbound.sharedOptions.ExcludeSourceCIDR),
-		len(s.inbound.sharedIncludeMAC),
-		len(s.inbound.sharedExcludeMAC),
-	)
+func (s *sharedRewrite) attachmentDescriptions() []string {
+	attachments := s.dataPlane.AttachmentDiagnostics()
+	descriptions := make([]string, 0, len(attachments))
+	for _, a := range attachments {
+		descriptions = append(descriptions, a.InterfaceName+"("+a.Mechanism+")")
+	}
+	return descriptions
 }
 
 func (s *sharedRewrite) startListeners() error {
@@ -173,31 +158,15 @@ func (s *sharedRewrite) Close() error {
 		return nil
 	}
 	s.lifecycleAccess.Lock()
-	defer s.lifecycleAccess.Unlock()
-	var closeErr error
 	s.stopFlowJanitor()
-	if s.dataPlane != nil {
-		closeErr = s.dataPlane.Close()
-		if s.dataPlane.IsClosed() {
-			s.dataPlane = nil
-		}
-	}
 	s.purgeUDP()
-	backend := s.takeSharedBackend()
-	var backendErr error
-	if backend != nil && s.dataPlane != nil {
-		s.setSharedBackend(backend)
-	} else if backend != nil {
-		backendErr = backend.Close()
-		if !backend.IsClosed() {
-			s.setSharedBackend(backend)
-			if backendErr == nil {
-				backendErr = E.New("shared-network eBPF backend remained open after close")
-			}
-		}
+	var err error
+	if s.dataPlane != nil {
+		err = s.dataPlane.Close()
+		s.publishBackend(s.dataPlane.Backend())
 	}
-	listenerErr := s.closeListeners()
-	return E.Errors(closeErr, backendErr, listenerErr)
+	s.lifecycleAccess.Unlock()
+	return E.Errors(err, s.closeListeners())
 }
 
 func (s *sharedRewrite) closeListeners() error {
@@ -205,35 +174,17 @@ func (s *sharedRewrite) closeListeners() error {
 }
 
 func (s *sharedRewrite) IsClosed() bool {
-	if s == nil {
-		return true
+	return s == nil || (s.dataPlane == nil || s.dataPlane.IsClosed()) && !s.listeners.hasResources()
+}
+
+func (s *sharedRewrite) sharedBackendInstance() *MEBPF.SharedPacketRewriteBackend {
+	return s.sharedBackend.Load()
+}
+
+func (s *sharedRewrite) publishBackend(backend *MEBPF.SharedPacketRewriteBackend) {
+	if s.sharedBackend.Swap(backend) != backend {
+		s.inbound.bypassPolicyState.refreshBackends(s.inbound.bypassPolicyBackendNames())
 	}
-	s.lifecycleAccess.RLock()
-	defer s.lifecycleAccess.RUnlock()
-	return s.dataPlane == nil && s.sharedBackendInstance() == nil && s.listeners.isClosed()
-}
-
-func (s *sharedRewrite) sharedBackendInstance() *ECommon.SharedNetworkBackend {
-	s.backendAccess.RLock()
-	defer s.backendAccess.RUnlock()
-	return s.sharedBackend
-}
-
-func (s *sharedRewrite) takeSharedBackend() *ECommon.SharedNetworkBackend {
-	s.backendAccess.Lock()
-	backend := s.sharedBackend
-	s.sharedBackend = nil
-	s.backendAccess.Unlock()
-	s.inbound.bypassPolicyState.refreshBackends(s.inbound.bypassPolicyBackendNames())
-	return backend
-}
-
-func (s *sharedRewrite) setSharedBackend(backend *ECommon.SharedNetworkBackend) {
-	s.backendAccess.Lock()
-	s.sharedBackend = backend
-	s.backendAccess.Unlock()
-	localBackends, sharedBackends := s.inbound.bypassPolicyBackendNames()
-	s.inbound.bypassPolicyState.refreshBackends(localBackends, sharedBackends)
 }
 
 // purgeUDP resets client-facing UDP state after the attachment set changes.
@@ -249,9 +200,8 @@ func (s *sharedRewrite) packetWarn(message ...any) {
 	s.udpWarnings.packetInfo.warn(s.inbound.logWarn, message...)
 }
 
+// Reconcile and Close serialize janitor ownership with lifecycleAccess.
 func (s *sharedRewrite) startFlowJanitor() {
-	s.janitorAccess.Lock()
-	defer s.janitorAccess.Unlock()
 	if s.janitorCancel != nil {
 		return
 	}
@@ -259,44 +209,82 @@ func (s *sharedRewrite) startFlowJanitor() {
 	done := make(chan struct{})
 	s.janitorCancel = cancel
 	s.janitorDone = done
-	go s.runFlowJanitor(ctx, done)
+	backend := s.sharedBackendInstance()
+	go s.runFlowJanitor(ctx, done, backend)
+	log.Debugln("[EBPF] shared packet-rewrite active: attachments=[%s], redirect_listener_port=%d, dns_mode=%s, ipv6=%v, bypass_private_address=%v, source_cidr={include:%d, exclude:%d}, source_mac={include:%d, exclude:%d}",
+		strings.Join(s.attachmentDescriptions(), ", "), s.listeners.selectedPort(), s.inbound.sharedDNSMode,
+		s.inbound.sharedRewriteIPv6Enabled(), s.inbound.sharedBypassPrivate,
+		len(s.inbound.sharedOptions.IncludeSourceCIDR), len(s.inbound.sharedOptions.ExcludeSourceCIDR),
+		len(s.inbound.sharedIncludeMAC), len(s.inbound.sharedExcludeMAC))
 }
 
 func (s *sharedRewrite) stopFlowJanitor() {
-	s.janitorAccess.Lock()
 	if s.janitorCancel == nil {
-		s.janitorAccess.Unlock()
 		return
 	}
 	cancel := s.janitorCancel
 	done := s.janitorDone
 	s.janitorCancel = nil
 	s.janitorDone = nil
-	s.janitorAccess.Unlock()
 	cancel()
 	<-done
 }
 
-func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}) {
+func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}, backend *MEBPF.SharedPacketRewriteBackend) {
 	defer close(done)
-	backend := s.sharedBackendInstance()
 	if backend == nil {
 		return
 	}
-	runSharedFlowJanitor(ctx, backend, func() bool {
-		return s.dataPlane != nil && s.dataPlane.isEnabled()
+	runSharedFlowJanitor(ctx, sharedFlowMaintenanceBackend{s, backend}, func() bool {
+		return s.dataPlane.State().Enabled
 	}, func(message ...any) {
 		s.janitorWarnings.warn(s.inbound.logWarn, message...)
 	})
+}
+
+type sharedFlowMaintenanceBackend struct {
+	owner *sharedRewrite
+	*MEBPF.SharedPacketRewriteBackend
+}
+
+func (b sharedFlowMaintenanceBackend) SweepOrphanedFlows(idle time.Duration, budget uint32) (MEBPF.SharedPacketRewriteSweepResult, error) {
+	result, err := b.SharedPacketRewriteBackend.SweepOrphanedFlows(idle, budget)
+	b.owner.maintenanceAccess.Lock()
+	defer b.owner.maintenanceAccess.Unlock()
+	m := &b.owner.maintenance
+	m.Name, m.UpdatedAt = "sb_sh_orig", time.Now()
+	m.Capacity = b.MapCapacity().Proxy
+	m.Passes++
+	m.Scanned += uint64(result.Scanned)
+	m.Removed += uint64(result.Removed)
+	m.Complete, m.UsageKnown = result.Complete && err == nil, result.UsageKnown && err == nil
+	if m.UsageKnown {
+		m.Entries = result.Usage.Entries
+	}
+	m.LastError = ""
+	if err != nil {
+		m.Failures++
+		m.LastError = err.Error()
+	}
+	return result, err
+}
+
+func (s *sharedRewrite) mapMaintenance() []ECommon.MapMaintenance {
+	s.maintenanceAccess.Lock()
+	defer s.maintenanceAccess.Unlock()
+	if s.maintenance.Passes == 0 {
+		return nil
+	}
+	return []ECommon.MapMaintenance{s.maintenance}
 }
 
 type sharedFlowJanitorBackend interface {
 	NextFlowReleaseDelay(time.Time) (time.Duration, bool)
 	FlushReleasedFlows(time.Time, uint32) (uint32, error)
 	FlowWake() <-chan struct{}
-	KnownFlowUsage() ECommon.MapUsage
+	KnownFlowUsage() MEBPF.MapUsage
 	TokenReservationFailures() (uint64, error)
-	SweepOrphanedFlows(time.Duration, uint32) (ECommon.SharedNetworkFlowSweepResult, error)
+	SweepOrphanedFlows(time.Duration, uint32) (MEBPF.SharedPacketRewriteSweepResult, error)
 }
 
 func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend, attached func() bool, warn func(...any)) {
@@ -442,12 +430,8 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 				pressure = true
 			}
 			warn("sweep orphaned shared-network flows: ", err)
-			resetPressureTimer(pressure || scanInProgress)
 		} else {
 			scanInProgress = !result.Complete
-			if result.Complete {
-				resetSweepTimer()
-			}
 			if !result.Complete {
 				resetSweepTimer()
 				resetPressureTimer(true)
@@ -476,7 +460,7 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 	}
 }
 
-func updateSharedFlowWakeState(pressure, knownPressure, scanInProgress bool, usage ECommon.MapUsage) (bool, bool) {
+func updateSharedFlowWakeState(pressure, knownPressure, scanInProgress bool, usage MEBPF.MapUsage) (bool, bool) {
 	if !knownPressure {
 		knownPressure = flowUsagePressure(false, usage)
 	} else if !flowUsagePressure(true, usage) {
@@ -485,38 +469,23 @@ func updateSharedFlowWakeState(pressure, knownPressure, scanInProgress bool, usa
 	return knownPressure, pressure || knownPressure || scanInProgress
 }
 
-func flowUsagePressure(active bool, usage ECommon.MapUsage) bool {
-	if usage.Capacity == 0 {
-		return false
-	}
+func flowUsagePressure(active bool, usage MEBPF.MapUsage) bool {
 	if active {
-		return uint64(usage.Entries)*100 > uint64(usage.Capacity)*sharedFlowPressureExitPercent
+		return EBPFRuntime.MapUsageAbovePercent(usage, sharedFlowPressureExitPercent)
 	}
-	return uint64(usage.Entries)*100 >= uint64(usage.Capacity)*sharedFlowPressureEnterPercent
+	return EBPFRuntime.MapUsageAtLeastPercent(usage, sharedFlowPressureEnterPercent)
 }
 
-func updateSharedFlowPressure(active bool, belowExitRounds int, usage ECommon.MapUsage) (bool, int, bool, bool) {
-	if usage.Capacity == 0 {
-		return active, 0, false, false
-	}
-	if !active {
-		if uint64(usage.Entries)*100 >= uint64(usage.Capacity)*sharedFlowPressureEnterPercent {
-			return true, 0, true, false
-		}
-		return false, 0, false, false
-	}
-	if uint64(usage.Entries)*100 > uint64(usage.Capacity)*sharedFlowPressureExitPercent {
-		return true, 0, false, false
-	}
-	belowExitRounds++
-	if belowExitRounds < sharedFlowPressureExitRounds {
-		return true, belowExitRounds, false, false
-	}
-	return false, 0, false, true
+func updateSharedFlowPressure(active bool, belowExitRounds int, usage MEBPF.MapUsage) (bool, int, bool, bool) {
+	active, rounds, entered, exited := EBPFRuntime.UpdateMapPressure(
+		active,
+		uint32(belowExitRounds),
+		usage,
+		EBPFRuntime.MapPressureHysteresis{
+			EnterPercent: sharedFlowPressureEnterPercent,
+			ExitPercent:  sharedFlowPressureExitPercent,
+			ExitRounds:   sharedFlowPressureExitRounds,
+		},
+	)
+	return active, int(rounds), entered, exited
 }
-
-var _ = unix.ENOENT
-var _ = C.EBPF
-var _ = N.NewCustomAddr
-var _ = inbound.ApplyAdditions
-var _ = net.IPv4len

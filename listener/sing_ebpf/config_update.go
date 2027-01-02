@@ -59,21 +59,27 @@ func (i *Inbound) udpTimeoutSteps(next time.Duration) []reversibleStep {
 	if next == previous {
 		return nil
 	}
+	setTimeout := func(timeout time.Duration) error {
+		// A downstream can appear for the first time during a config update.
+		// Serialize its initial map configuration with publishing this timeout.
+		i.bypassRuleSetAccess.Lock()
+		defer i.bypassRuleSetAccess.Unlock()
+		if backend := i.sharedRewriteBackend(); backend != nil {
+			if err := backend.SetUDPTimeout(timeout); err != nil {
+				return err
+			}
+		}
+		i.udpTimeout.Store(int64(timeout))
+		return nil
+	}
 	steps := []reversibleStep{{
 		name:   "UDP timeout",
-		apply:  func() error { i.udpTimeout.Store(int64(next)); return nil },
-		revert: func() error { i.udpTimeout.Store(int64(previous)); return nil },
+		apply:  func() error { return setTimeout(next) },
+		revert: func() error { return setTimeout(previous) },
 	}}
 	if backend := i.cgroupBackendInstance(); backend != nil {
 		steps = append(steps, reversibleStep{
 			name:   "cgroup UDP timeout",
-			apply:  func() error { return backend.SetUDPTimeout(next) },
-			revert: func() error { return backend.SetUDPTimeout(previous) },
-		})
-	}
-	if backend := i.sharedRewriteBackend(); backend != nil {
-		steps = append(steps, reversibleStep{
-			name:   "shared packet-rewrite UDP timeout",
 			apply:  func() error { return backend.SetUDPTimeout(next) },
 			revert: func() error { return backend.SetUDPTimeout(previous) },
 		})
@@ -100,9 +106,8 @@ func (i *Inbound) bypassRuleSetStep(options LC.EBPF) (*reversibleStep, error) {
 	if slices.Equal(nextLocal, currentLocal) && slices.Equal(nextShared, currentShared) {
 		return nil, nil
 	}
-	// Whether the scopes share one bypass table is decided when the data
-	// planes are built: the shared packet-rewrite plane either borrows the
-	// cgroup's table or creates its own. Moving between the two takes a rebuild.
+	// The scope split determines which compiled rules are published for DNS
+	// and applied to each data plane. That layout is fixed at startup.
 	if bypassScopesSplit(i.localEnabled, i.sharedEnabled, nextLocal, nextShared) != i.bypassSplit {
 		return nil, ErrRebuildRequired
 	}

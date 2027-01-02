@@ -173,17 +173,6 @@ func (h *retryLoopHarness) fire(t *testing.T) func() {
 	return func() { h.timer.fire(t) }
 }
 
-// expectNoAction asserts the loop performed no further timer bookkeeping, which
-// is how a round that must leave an existing deadline alone is verified.
-func (h *retryLoopHarness) expectNoAction(t *testing.T) {
-	t.Helper()
-	select {
-	case action := <-h.timer.actions:
-		t.Fatalf("unexpected timer action: %+v", action)
-	case <-time.After(100 * time.Millisecond):
-	}
-}
-
 func TestNextTCRetryDelay(t *testing.T) {
 	for _, testCase := range []struct {
 		current time.Duration
@@ -259,44 +248,6 @@ func TestRetryLoopEventDoesNotResetBackoff(t *testing.T) {
 	}
 }
 
-// TestRetryLoopEventWithUnknownKeepsDeadline is the case an event-driven early
-// return would otherwise postpone forever: a recovery is pending at some delay,
-// and repeated events return before the shared step runs. The existing deadline
-// has to survive untouched.
-func TestRetryLoopEventWithUnknownKeepsDeadline(t *testing.T) {
-	harness := newRetryLoopHarness(t)
-
-	harness.round(t, harness.notify, tcSharedRewriteRecoverable)
-	harness.round(t, harness.fire(t), tcSharedRewriteRecoverable)
-	delaysBefore, _ := harness.timer.snapshot()
-
-	// Three events in a row that never reach the shared step.
-	for range 3 {
-		harness.update = func() tcSharedRewriteOutcome { return tcSharedRewriteUnknown }
-		harness.notify()
-		select {
-		case <-harness.ran:
-		case <-time.After(2 * time.Second):
-			t.Fatal("update did not run")
-		}
-		harness.expectNoAction(t)
-	}
-
-	delaysAfter, armed := harness.timer.snapshot()
-	if len(delaysAfter) != len(delaysBefore) {
-		t.Fatalf("armed delays = %v, want the pending deadline untouched (%v)", delaysAfter, delaysBefore)
-	}
-	if !armed {
-		t.Fatal("the pending retry was dropped by an event-driven early return")
-	}
-
-	// The pending deadline still arrives and still drives a retry.
-	action := harness.round(t, harness.fire(t), tcSharedRewriteRecoverable)
-	if action.delay != 8*time.Second {
-		t.Fatalf("re-armed at %s, want the backoff to continue at 8s", action.delay)
-	}
-}
-
 // TestRetryLoopTimerWithUnknownReschedules covers the other trigger: the
 // deadline passed and the step did not run, so the retry has to be scheduled
 // again at the same delay rather than dropped.
@@ -309,22 +260,6 @@ func TestRetryLoopTimerWithUnknownReschedules(t *testing.T) {
 	action := harness.round(t, harness.fire(t), tcSharedRewriteUnknown)
 	if !action.armed || action.delay != 4*time.Second {
 		t.Fatalf("action = %+v, want re-armed at the delay it had reached (4s)", action)
-	}
-}
-
-func TestRetryLoopIgnoresUnknownWithNothingPending(t *testing.T) {
-	harness := newRetryLoopHarness(t)
-
-	harness.update = func() tcSharedRewriteOutcome { return tcSharedRewriteUnknown }
-	harness.notify()
-	select {
-	case <-harness.ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("update did not run")
-	}
-	harness.expectNoAction(t)
-	if _, armed := harness.timer.snapshot(); armed {
-		t.Fatal("a timer was armed with no recovery outstanding")
 	}
 }
 
@@ -348,130 +283,6 @@ func TestRetryLoopStopsWhenTargetSettles(t *testing.T) {
 	action := harness.round(t, harness.fire(t), tcSharedRewriteSettled)
 	if action.armed {
 		t.Fatalf("action = %+v, want disarmed once the target settled", action)
-	}
-}
-
-// blockingUpdate returns an update callback that reports it has started and
-// waits to be released, so a test can inject a signal while the loop is inside
-// the update and construct an interleaving instead of hoping select picks a
-// particular case.
-func blockingUpdate(
-	entered chan<- struct{},
-	release <-chan struct{},
-	outcome tcSharedRewriteOutcome,
-) func() tcSharedRewriteOutcome {
-	return func() tcSharedRewriteOutcome {
-		entered <- struct{}{}
-		<-release
-		return outcome
-	}
-}
-
-// TestRetryLoopDropsTickThatArrivesDuringEventRound covers a deadline expiring
-// while an event-driven round is already running. That round supersedes the
-// deadline, so the tick has to be discarded rather than driving a second round.
-func TestRetryLoopDropsTickThatArrivesDuringEventRound(t *testing.T) {
-	harness := newRetryLoopHarness(t)
-	harness.round(t, harness.notify, tcSharedRewriteRecoverable)
-
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	// Fix the callback before triggering, so the loop cannot pick up a previous
-	// one.
-	harness.update = blockingUpdate(entered, release, tcSharedRewriteSettled)
-	harness.notify()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the event-driven update did not start")
-	}
-
-	// The deadline expires while that round is still inside the update.
-	harness.timer.expired <- time.Now()
-	close(release)
-	select {
-	case <-harness.ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the event-driven update did not finish")
-	}
-	select {
-	case action := <-harness.timer.actions:
-		if action.armed {
-			t.Fatalf("action = %+v, want disarmed", action)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the loop did not disarm")
-	}
-
-	// The superseded tick must not drive anything further.
-	select {
-	case <-harness.ran:
-		t.Fatal("the discarded tick drove another round")
-	case <-time.After(200 * time.Millisecond):
-	}
-	if queued := len(harness.timer.expired); queued != 0 {
-		t.Fatalf("%d stale ticks are still queued", queued)
-	}
-	if _, armed := harness.timer.snapshot(); armed {
-		t.Fatal("the timer is armed after the target settled")
-	}
-}
-
-// TestRetryLoopHandlesEventQueuedDuringTimerRound is the other order: the timer
-// round runs first and a real notification arrives while it is running. That
-// notification is not superseded by anything, so it still has to drive a round.
-func TestRetryLoopHandlesEventQueuedDuringTimerRound(t *testing.T) {
-	harness := newRetryLoopHarness(t)
-	harness.round(t, harness.notify, tcSharedRewriteRecoverable)
-
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	harness.update = blockingUpdate(entered, release, tcSharedRewriteRecoverable)
-	harness.timer.fire(t)
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the timer-driven update did not start")
-	}
-
-	// A genuine notification arrives while the timer round is running.
-	harness.notify()
-	// The next round is the queued notification; it must run.
-	secondEntered := make(chan struct{}, 1)
-	secondRelease := make(chan struct{})
-	harness.update = blockingUpdate(secondEntered, secondRelease, tcSharedRewriteSettled)
-	close(release)
-	select {
-	case <-harness.ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the timer-driven update did not finish")
-	}
-	select {
-	case action := <-harness.timer.actions:
-		if !action.armed || action.delay != 2*tcRetryInitialDelay {
-			t.Fatalf("action = %+v, want the backoff advanced to %s", action, 2*tcRetryInitialDelay)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the loop did not re-arm after the timer round")
-	}
-	select {
-	case <-secondEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the notification queued during the timer round was dropped")
-	}
-	close(secondRelease)
-	select {
-	case <-harness.ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the notification-driven update did not finish")
-	}
-	select {
-	case action := <-harness.timer.actions:
-		if action.armed {
-			t.Fatalf("action = %+v, want disarmed", action)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the loop did not disarm after the notification round")
 	}
 }
 

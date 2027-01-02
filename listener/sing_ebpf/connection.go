@@ -9,10 +9,13 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"unsafe"
 
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	"github.com/metacubex/mihomo/adapter/inbound"
 	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 
 	E "github.com/metacubex/sing/common/exceptions"
@@ -106,27 +109,20 @@ func (i *Inbound) newCgroupTCPConnection(conn net.Conn, listenerDestination neti
 	i.tunnel.HandleTCPConn(conn, metadata)
 }
 
-func (i *Inbound) newTCConnection(backend *ECommon.TCBackend, conn net.Conn, destination netip.AddrPort) {
+func (i *Inbound) newTCConnection(backend *MEBPF.TCBackend, conn net.Conn, destination netip.AddrPort) {
 	source, ok := addrPortOf(conn.RemoteAddr())
 	if !ok {
 		_ = conn.Close()
 		return
 	}
-	assignment, err := backend.LookupAssignment(ECommon.ProtocolTCP, source, destination, 0, true)
+	assignment, handle, err := backend.AcceptTCP(source, destination)
 	if err != nil {
 		i.udpWarnings.cleanup.warn(i.logWarn, "lookup TC eBPF TCP assignment: ", err)
 		_ = conn.Close()
 		return
 	}
-	if backend.Isolated() {
-		handle, err := backend.AcquireReturnRoute(ECommon.ProtocolTCP, source, destination)
-		if err != nil {
-			_ = conn.Close()
-			return
-		}
-		conn = &tcReturnConn{Conn: conn, handle: handle}
-	}
-	if i.hijackTCDNS(destination, assignment.Path == ECommon.TCPathShared) {
+	conn = &tcReturnConn{Conn: conn, handle: handle, inbound: i}
+	if i.hijackTCDNS(destination, assignment.Path == MEBPF.TCPathShared) {
 		i.startTCPDNSRelay(conn)
 		return
 	}
@@ -152,7 +148,7 @@ func (i *Inbound) NewPacket(data []byte, oob []byte, source netip.AddrPort) {
 	// One pass over the control messages serves both data planes; the cgroup
 	// path only needs the packet address and the TC path the original
 	// destination, and both come out of the same walk.
-	packetAddress, destination, interfaceIndex, err := packetDestinationsFromOOB(oob)
+	packetAddress, destination, err := packetDestinationsFromOOB(oob)
 	if err != nil {
 		i.udpWarnings.packetInfo.warn(i.logWarn, "read eBPF UDP packet info: ", err)
 		_ = pool.Put(data)
@@ -167,7 +163,7 @@ func (i *Inbound) NewPacket(data []byte, oob []byte, source netip.AddrPort) {
 		_ = pool.Put(data)
 		return
 	}
-	i.newTCPacket(backend, data, destination, interfaceIndex, source)
+	i.newTCPacket(backend, data, destination, source)
 }
 
 func (i *Inbound) newCgroupPacket(data []byte, redirectAddress netip.Addr, source netip.AddrPort) {
@@ -178,128 +174,72 @@ func (i *Inbound) newCgroupPacket(data []byte, redirectAddress netip.Addr, sourc
 		return
 	}
 	client := source
-	original, loaded := i.udpClientTable.cachedCgroupOriginal(client, redirectAddress)
+	original, clientState, loaded := i.udpClientTable.cachedCgroupOriginal(client, redirectAddress)
 	if !loaded {
 		redirectDestination := netip.AddrPortFrom(redirectAddress, i.listeners.selectedPort())
-		var err error
-		original, err = backend.LookupOriginal(ECommon.ProtocolUDP, redirectDestination)
+		resolved, err := backend.LookupOriginal(ECommon.ProtocolUDP, redirectDestination)
 		if errors.Is(err, unix.ENOENT) {
-			original, err = backend.RecoverUDPOriginal(redirectDestination)
+			resolved, err = backend.RecoverUDPOriginal(redirectDestination)
 		}
 		if errors.Is(err, unix.ENOENT) {
-			original, err = backend.RecoverConnectedUDPOriginal(redirectDestination)
+			resolved, err = backend.RecoverConnectedUDPOriginal(redirectDestination)
 		}
+		original = ECommon.OriginalDestination(resolved)
 		if err != nil {
 			i.udpWarnings.originalDestination.warn(i.logWarn, "lookup cgroup eBPF UDP original destination: ", err)
 			_ = pool.Put(data)
 			return
 		}
-		i.udpClientTable.setCgroupBinding(client, original, redirectAddress)
+		clientState = i.udpClientTable.setCgroupBindingState(client, original, redirectAddress)
 	}
 	if i.hijackDNS(original.Destination) {
-		clientState := i.udpClientTable.loadOrCreate(client)
 		// Resolving may take a network round trip; never do that on the read
 		// loop. The DNS goroutine owns and returns the payload to the pool.
 		i.startUDPDNSRelay(data, client, clientState, original.Destination)
 		return
 	}
-	i.forwardLocalUDP(data, client, original.Destination, original.ConnectedUDP)
+	i.forwardLocalUDPState(data, client, original.Destination, clientState)
 }
 
-func (i *Inbound) newTCPacket(backend *ECommon.TCBackend, data []byte, destination netip.AddrPort, interfaceIndex uint32, source netip.AddrPort) {
+func (i *Inbound) newTCPacket(backend *MEBPF.TCBackend, data []byte, destination netip.AddrPort, source netip.AddrPort) {
 	if !destination.IsValid() {
 		i.udpWarnings.packetInfo.warn(i.logWarn, "TC eBPF UDP original destination is missing")
 		_ = pool.Put(data)
 		return
 	}
 	client := source
-	if backend.Isolated() {
-		interfaceIndex = 0
-	}
-	// The assignment record only carries per-flow facts (source MAC, socket
-	// cookie, path), so it is read once per client/destination pair. Every
-	// later packet of the flow skips the map syscall and the state write.
-	bound, sharedPath := i.udpClientTable.hasDirectBinding(client, destination)
+	// The binding records the per-flow path and return route, so it is read
+	// once per client/destination pair. Every later packet of the flow skips
+	// the map syscall and the state write.
+	clientState, bound, sharedPath := i.udpClientTable.directBinding(client, destination)
 	if !bound {
-		assignment, assignedIndex, err := lookupTCUDPAssignment(backend, client, destination, interfaceIndex)
+		assignment, err := backend.LookupUDPAssignment(client, destination, 0)
 		if err != nil {
 			i.udpWarnings.originalDestination.warn(i.logWarn, "lookup TC eBPF UDP assignment: ", err)
 			_ = pool.Put(data)
 			return
 		}
-		sharedPath = assignment.Path == ECommon.TCPathShared
-		var sourceMAC net.HardwareAddr
-		if sharedPath && assignment.SourceMACValid != 0 {
-			sourceMAC = net.HardwareAddr(assignment.SourceMAC[:])
+		sharedPath = assignment.Path == MEBPF.TCPathShared
+		handle, err := backend.AcquireUDPReturnRoute(client, destination, assignment.NetworkGeneration)
+		if err != nil {
+			i.udpWarnings.cleanup.warn(i.logWarn, "retain TC UDP return route: ", err)
+			_ = pool.Put(data)
+			return
 		}
-		var handle ECommon.TCReturnHandle
-		if backend.Isolated() {
-			handle, err = backend.AcquireReturnRoute(ECommon.ProtocolUDP, client, destination)
-			if err != nil {
-				i.udpWarnings.cleanup.warn(i.logWarn, "retain TC UDP return route: ", err)
-				_ = pool.Put(data)
-				return
-			}
-		}
-		i.udpClientTable.setDirectBinding(client, destination, sourceMAC, assignment.SocketCookie, sharedPath, func() {
-			handle.Release()
-			if err := backend.DeleteUDPAssignment(client, destination, assignedIndex, assignment); err != nil {
-				i.udpWarnings.cleanup.warn(i.logWarn, "retire TC UDP assignment: ", err)
-			}
-		}, handle)
+		retirement := &tcUDPAssignmentRetirement{inbound: i, backend: backend, assignment: assignment}
+		clientState = i.udpClientTable.setDirectBindingState(client, destination, sharedPath, retirement, handle)
 	}
 	if i.hijackTCDNS(destination, sharedPath) {
-		clientState := i.udpClientTable.loadOrCreate(client)
 		i.startUDPDNSRelay(data, client, clientState, destination)
 		return
 	}
-	i.forwardLocalUDP(data, client, destination, false)
+	i.forwardLocalUDPState(data, client, destination, clientState)
 }
 
-// lookupTCUDPAssignment finds the record a datagram was delivered under and the
-// interface index it is stored with. A live record goes first; a retired one
-// belongs to a datagram that was already queued here when its session closed.
-func lookupTCUDPAssignment(backend *ECommon.TCBackend, client, destination netip.AddrPort, interfaceIndex uint32) (ECommon.TCAssignment, uint32, error) {
-	indexes := [...]uint32{interfaceIndex, 0}
-	candidates := indexes[:]
-	if interfaceIndex == 0 {
-		candidates = indexes[:1]
-	}
-	var (
-		assignment ECommon.TCAssignment
-		err        error
-	)
-	for _, index := range candidates {
-		if assignment, err = backend.LookupAssignment(ECommon.ProtocolUDP, client, destination, index, false); err == nil {
-			return assignment, index, nil
-		}
-	}
-	if errors.Is(err, unix.ENOENT) {
-		for _, index := range candidates {
-			if retired, retiredErr := backend.LookupRetiredUDPAssignment(client, destination, index); retiredErr == nil {
-				return retired, index, nil
-			}
-		}
-	}
-	return ECommon.TCAssignment{}, 0, err
-}
-
-// forwardLocalUDP forwards a UDP datagram from a local or TC client to the
-// mihomo tunnel with per-packet write-back through the reply socket / cgroup
-// redirect as selected by the client's data plane.
-func (i *Inbound) forwardLocalUDP(data []byte, client netip.AddrPort, destination netip.AddrPort, connected bool) {
-	metadata := &C.Metadata{
-		NetWork: C.UDP,
-		Type:    C.EBPF,
-		DstIP:   destination.Addr().Unmap(),
-		DstPort: destination.Port(),
-		SrcIP:   client.Addr().Unmap(),
-		SrcPort: client.Port(),
-	}
-	inbound.ApplyAdditions(metadata, i.additions...)
-
-	clientState := i.udpClientTable.loadOrCreate(client)
-	clientState.activity.retain()
+// forwardLocalUDPState builds the packet and metadata in one allocation and
+// hands them to the tunnel. The metadata lives inside the packet, so both have
+// the same lifetime and the caller's client state needs no second lookup.
+func (i *Inbound) forwardLocalUDPState(data []byte, client netip.AddrPort, destination netip.AddrPort, clientState *udpClientState) {
 	packet := &udpPacket{
 		inbound:     i,
 		client:      client,
@@ -307,7 +247,17 @@ func (i *Inbound) forwardLocalUDP(data []byte, client netip.AddrPort, destinatio
 		data:        data,
 		lAddr:       clientState.localAddr(),
 	}
-	i.tunnel.HandleUDPPacket(packet, metadata)
+	packet.metadata = C.Metadata{
+		NetWork: C.UDP,
+		Type:    C.EBPF,
+		DstIP:   destination.Addr().Unmap(),
+		DstPort: destination.Port(),
+		SrcIP:   client.Addr().Unmap(),
+		SrcPort: client.Port(),
+	}
+	inbound.ApplyAdditions(&packet.metadata, i.additions...)
+	clientState.activity.retain()
+	i.tunnel.HandleUDPPacket(packet, &packet.metadata)
 }
 
 // hijackDNS reports whether a port-53 flow the local role delivered should be
@@ -336,6 +286,7 @@ func (i *Inbound) hijackTCDNS(destination netip.AddrPort, sharedPath bool) bool 
 }
 
 type udpPacket struct {
+	metadata    C.Metadata
 	inbound     *Inbound
 	client      netip.AddrPort
 	clientState *udpClientState
@@ -372,6 +323,10 @@ func (i *Inbound) writeUDPReply(client netip.AddrPort, clientState *udpClientSta
 	// every UDP reply of the inbound through one lock, syscall included.
 	i.lifecycleAccess.RLock()
 	defer i.lifecycleAccess.RUnlock()
+	return i.writeUDPReplyLocked(client, clientState, destinationAddress, payload)
+}
+
+func (i *Inbound) writeUDPReplyLocked(client netip.AddrPort, clientState *udpClientState, destinationAddress netip.AddrPort, payload []byte) error {
 	clientState.activity.touch()
 	binding, loaded, cgroupPlane := clientState.replyBinding(destinationAddress)
 	if !loaded {
@@ -385,11 +340,13 @@ func (i *Inbound) writeUDPReply(client netip.AddrPort, clientState *udpClientSta
 				return err
 			}
 			if !i.udpClientTable.setCgroupReplyBinding(client, clientState, destinationAddress, redirectAddress) {
+				// A concurrent reply may have installed the binding first, or
+				// the client state closed. Drop the redirect reserved for this
+				// attempt and reuse the installed binding when there is one.
 				_ = backend.DeleteRedirect(
 					ECommon.ProtocolUDP,
 					netip.AddrPortFrom(redirectAddress, i.listeners.selectedPort()),
 				)
-				return E.New("cgroup eBPF UDP reply binding was rejected")
 			}
 			binding, loaded = clientState.redirectBinding(destinationAddress)
 			if !loaded {
@@ -401,8 +358,8 @@ func (i *Inbound) writeUDPReply(client netip.AddrPort, clientState *udpClientSta
 		if !clientState.hasAddressFamily(destinationAddress.Addr().Is4()) {
 			return E.New("eBPF UDP reply alias limit reached or address family unavailable")
 		}
-		var handle ECommon.TCReturnHandle
-		if backend := i.tcBackend(); backend != nil && backend.Isolated() {
+		var handle MEBPF.TCReturnHandle
+		if backend := i.tcBackend(); backend != nil {
 			original := clientState.returnRoute(destinationAddress.Addr().Is4())
 			var err error
 			handle, err = backend.AcquireReplyRoute(original, destinationAddress)
@@ -413,8 +370,6 @@ func (i *Inbound) writeUDPReply(client netip.AddrPort, clientState *udpClientSta
 		installed := i.udpClientTable.setDirectReplyBinding(client, clientState, destinationAddress, handle)
 		if !installed {
 			handle.Release()
-		}
-		if !installed {
 			return E.New("eBPF UDP session closed or reply alias was rejected")
 		}
 		binding, loaded = clientState.redirectBinding(destinationAddress)
@@ -460,7 +415,7 @@ func (i *Inbound) newTCUDPReplySocket(source netip.AddrPort) (socket *net.UDPCon
 	if i.tcNamespace == nil {
 		return i.newTCUDPReplySocketInNamespace(source)
 	}
-	err = i.tcNamespace.with(func() error { var err error; socket, err = i.newTCUDPReplySocketInNamespace(source); return err })
+	err = i.tcNamespace.With(func() error { var err error; socket, err = i.newTCUDPReplySocketInNamespace(source); return err })
 	return
 }
 func (i *Inbound) newTCUDPReplySocketInNamespace(source netip.AddrPort) (*net.UDPConn, error) {
@@ -468,7 +423,7 @@ func (i *Inbound) newTCUDPReplySocketInNamespace(source netip.AddrPort) (*net.UD
 	if source.Addr().Is4() {
 		network = "udp4"
 	}
-	listenConfig := net.ListenConfig{Control: func(_ string, _ string, rawConn syscall.RawConn) error {
+	listenConfig := net.ListenConfig{Control: func(network, address string, rawConn syscall.RawConn) error {
 		var optionErr error
 		if err := rawConn.Control(func(fd uintptr) {
 			if optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); optionErr != nil {
@@ -487,10 +442,7 @@ func (i *Inbound) newTCUDPReplySocketInNamespace(source netip.AddrPort) (*net.UD
 		if optionErr != nil {
 			return optionErr
 		}
-		if i.selfBypass != nil {
-			return i.selfBypass.RegisterSocket(rawConn)
-		}
-		return nil
+		return dialer.ApplySocketProtect(network, address, rawConn)
 	}}
 	packetConnection, err := listenConfig.ListenPacket(contextBackground(), network, source.String())
 	if err != nil {
@@ -504,58 +456,75 @@ func (i *Inbound) newTCUDPReplySocketInNamespace(source netip.AddrPort) (*net.UD
 	return udpConnection, nil
 }
 
-func packetDestinationsFromOOB(oob []byte) (netip.Addr, netip.AddrPort, uint32, error) {
+func packetDestinationsFromOOB(oob []byte) (netip.Addr, netip.AddrPort, error) {
 	var packetAddress netip.Addr
 	var originalDestination netip.AddrPort
-	var interfaceIndex uint32
 	for len(oob) > 0 {
-		header, data, remainder, err := unix.ParseOneSocketControlMessage(oob)
-		if err != nil {
-			return netip.Addr{}, netip.AddrPort{}, 0, E.Cause(err, "parse IP packet info")
+		// Walk the control messages in place. unix.ParseOneSocketControlMessage
+		// copies the header and builds a remainder slice for every message,
+		// which is measurable overhead on a path that runs per datagram.
+		if len(oob) < unix.SizeofCmsghdr {
+			return netip.Addr{}, netip.AddrPort{}, E.Cause(unix.EINVAL, "parse IP packet info")
 		}
+		header := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+		length := uint64(header.Len)
+		if length < uint64(unix.CmsgLen(0)) || length > uint64(len(oob)) {
+			return netip.Addr{}, netip.AddrPort{}, E.Cause(unix.EINVAL, "parse IP packet info")
+		}
+		level := header.Level
+		kind := header.Type
+		data := oob[unix.CmsgLen(0):int(length)]
 		switch {
-		case header.Level == unix.IPPROTO_IP && header.Type == unix.IP_PKTINFO:
+		case level == unix.IPPROTO_IP && kind == unix.IP_PKTINFO:
 			if len(data) < unix.SizeofInet4Pktinfo {
-				return netip.Addr{}, netip.AddrPort{}, 0, E.New("invalid IPv4 packet info length: ", len(data))
+				return netip.Addr{}, netip.AddrPort{}, E.New("invalid IPv4 packet info length: ", len(data))
 			}
-			interfaceIndex = binary.NativeEndian.Uint32(data[:4])
 			var address [4]byte
 			copy(address[:], data[8:12])
 			packetAddress = netip.AddrFrom4(address)
-		case header.Level == unix.IPPROTO_IPV6 && header.Type == unix.IPV6_PKTINFO:
+		case level == unix.IPPROTO_IPV6 && kind == unix.IPV6_PKTINFO:
 			if len(data) < unix.SizeofInet6Pktinfo {
-				return netip.Addr{}, netip.AddrPort{}, 0, E.New("invalid IPv6 packet info length: ", len(data))
+				return netip.Addr{}, netip.AddrPort{}, E.New("invalid IPv6 packet info length: ", len(data))
 			}
-			interfaceIndex = binary.NativeEndian.Uint32(data[16:20])
 			var address [16]byte
 			copy(address[:], data[:16])
 			packetAddress = netip.AddrFrom16(address)
-		case header.Level == unix.SOL_IP && header.Type == unix.IP_RECVORIGDSTADDR && len(data) >= 8:
+		case level == unix.SOL_IP && kind == unix.IP_RECVORIGDSTADDR && len(data) >= 8:
 			var address [4]byte
 			copy(address[:], data[4:8])
 			originalDestination = netip.AddrPortFrom(netip.AddrFrom4(address), binary.BigEndian.Uint16(data[2:4]))
-		case header.Level == unix.SOL_IPV6 && header.Type == unix.IPV6_RECVORIGDSTADDR && len(data) >= 24:
+		case level == unix.SOL_IPV6 && kind == unix.IPV6_RECVORIGDSTADDR && len(data) >= 24:
 			var address [16]byte
 			copy(address[:], data[8:24])
 			originalDestination = netip.AddrPortFrom(netip.AddrFrom16(address), binary.BigEndian.Uint16(data[2:4]))
 		}
-		oob = remainder
+		next := unix.CmsgSpace(int(length) - unix.CmsgLen(0))
+		if next >= len(oob) {
+			break
+		}
+		oob = oob[next:]
 	}
 	if !packetAddress.IsValid() {
-		return netip.Addr{}, netip.AddrPort{}, 0, E.New("IP packet info is missing")
+		return netip.Addr{}, netip.AddrPort{}, E.New("IP packet info is missing")
 	}
-	return packetAddress, originalDestination, interfaceIndex, nil
+	return packetAddress, originalDestination, nil
 }
 
 type tcReturnConn struct {
 	net.Conn
-	handle ECommon.TCReturnHandle
-	once   sync.Once
+	handle  MEBPF.TCReturnHandle
+	inbound *Inbound
+	once    sync.Once
 }
 
 func (c *tcReturnConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.handle.Release)
+	c.once.Do(func() {
+		c.handle.Release()
+		if c.inbound != nil {
+			c.inbound.requestTCFlowSweep()
+		}
+	})
 	return err
 }
 func (c *tcReturnConn) Upstream() any { return c.Conn }
