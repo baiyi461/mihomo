@@ -68,10 +68,11 @@ func AttachTCXOrdered(interfaceIndex int, attachType CiliumEBPF.AttachType, prog
 			// preserve the priority contract through clsact instead.  Keep
 			// explicit unsupported errors recognizable so they can update the
 			// process-wide TCX capability cache.
-			if errors.Is(queryErr, CiliumEBPF.ErrNotSupported) ||
-				errors.Is(queryErr, unix.EOPNOTSUPP) || errors.Is(queryErr, unix.ENOSYS) ||
-				errors.Is(queryErr, unix.EINVAL) {
+			if errors.Is(queryErr, CiliumEBPF.ErrNotSupported) {
 				return nil, queryErr
+			}
+			if errors.Is(queryErr, unix.EOPNOTSUPP) || errors.Is(queryErr, unix.ENOSYS) || errors.Is(queryErr, unix.EINVAL) {
+				return nil, errors.Join(CiliumEBPF.ErrNotSupported, queryErr)
 			}
 			return nil, E.Errors(ErrTCXOrderUnavailable, E.Cause(queryErr, "query TCX programs"))
 		}
