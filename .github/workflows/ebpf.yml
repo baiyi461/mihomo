@@ -18,7 +18,7 @@ on:
     branches:
       - Alpha
     paths:
-      - "common/ebpf/**"
+      - "Makefile"
       - "listener/sing_ebpf/**"
       - "mihomo-ebpf/**"
       - ".github/workflows/ebpf.yml"
@@ -26,7 +26,7 @@ on:
     branches:
       - Alpha
     paths:
-      - "common/ebpf/**"
+      - "Makefile"
       - "listener/sing_ebpf/**"
       - "mihomo-ebpf/**"
       - ".github/workflows/ebpf.yml"
@@ -93,7 +93,7 @@ jobs:
             exit 1
           fi
           echo "runner:   $("${clang}" --version | head -n 1)"
-          echo "expected: $(sed -n 's/^clang: //p' common/ebpf/internal/bpfgen/manifest.txt)"
+          echo "expected: $(sed -n 's/^clang: //p' mihomo-ebpf/internal/bpfgen/manifest.txt)"
 
       - name: Check the generated eBPF objects are current
         env:
@@ -104,6 +104,12 @@ jobs:
       - name: Run eBPF backend unit tests
         working-directory: mihomo-ebpf
         run: go test -count=1 -tags with_ebpf ./...
+
+      - name: Compile privileged tests without running them
+        run: |
+          go test -tags 'with_gvisor with_ebpf ebpf_integration' ./listener/sing_ebpf -run '^$'
+          cd mihomo-ebpf
+          go test -tags 'with_ebpf ebpf_integration' ./... -run '^$'
 
   # The only tests in the tree that attach a program to a kernel. Salvaged from
   # build-ebpf.yml, which never ran them. The probe decides whether this runner
@@ -119,27 +125,24 @@ jobs:
           go-download-base-url: "https://github.com/MetaCubeX/go/releases/download/build"
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Install BPF build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libc6-dev linux-libc-dev
-
       - name: Probe eBPF capabilities
         id: probe
         shell: bash
+        working-directory: mihomo-ebpf
         run: |
-          set +e
-          sudo apt-get install -y bpftool >/dev/null 2>&1 || true
-          bash common/ebpf/check-kernel.sh --mode local > /tmp/ebpf-probe.log 2>&1
-          probe_status=$?
-          set -e
+          set -euo pipefail
+          CGO_ENABLED=0 go build -tags with_ebpf -o /tmp/ebpf-probe ./cmd/ebpf-probe
+          probe_status=0
+          sudo /tmp/ebpf-probe -mode all > /tmp/ebpf-probe.log 2>&1 || probe_status=$?
           cat /tmp/ebpf-probe.log
-          if [ "${probe_status}" -ne 0 ] || grep -Eq '^(FAIL|UNKNOWN) .*\[required' /tmp/ebpf-probe.log; then
-            echo "SKIP: runner cannot prove the required eBPF capabilities"
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skipped=false" >> "$GITHUB_OUTPUT"
-          fi
+          case "$probe_status" in
+            0) echo "skipped=false" >> "$GITHUB_OUTPUT" ;;
+            1)
+              echo "SKIP: runner cannot prove the required eBPF capabilities"
+              echo "skipped=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *) exit "$probe_status" ;;
+          esac
 
       - name: Run privileged eBPF integration tests
         if: steps.probe.outputs.skipped == 'false'
@@ -147,10 +150,10 @@ jobs:
         run: |
           set -euo pipefail
           go mod download
-          sudo -E env SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 GOCACHE=/tmp/gocache go test -count=1 -tags "with_gvisor with_ebpf ebpf_integration" ./common/ebpf/... -run 'Integration'
+          sudo -E env SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 GOCACHE=/tmp/gocache go test -count=1 -tags "with_gvisor with_ebpf ebpf_integration" ./listener/sing_ebpf -run 'Integration'
           cd mihomo-ebpf
           go mod download
-          sudo -E env CGO_ENABLED=0 GOCACHE=/tmp/gocache go test -count=1 -tags "with_ebpf ebpf_integration" ./runtime
+          sudo -E env SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 GOCACHE=/tmp/gocache go test -count=1 -tags "with_ebpf ebpf_integration" ./...
 
       - name: Copy probe log
         run: cp /tmp/ebpf-probe.log ebpf-probe.log

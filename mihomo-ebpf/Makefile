@@ -55,19 +55,14 @@ generate:
 check:
 	@set -e; \
 	temporary="$$(mktemp -d)"; \
-	restore() { \
-		for file in $(GENERATED); do cp "$$temporary/$$file" "$$file"; done; \
-		rm -rf "$$temporary"; \
-	}; \
-	trap restore EXIT; \
-	mkdir -p "$$temporary/$(GENERATED_DIR)"; \
-	cp $(GENERATED) "$$temporary/$(GENERATED_DIR)"; \
-	$(MAKE) generate; \
+	trap 'rm -rf "$$temporary"' EXIT; \
+	cp -R Makefile go.mod go.sum generate.go native "$$temporary/"; \
+	$(MAKE) -C "$$temporary" generate; \
 	for file in $(GENERATED); do \
 		cmp -s "$$file" "$$temporary/$$file" || { \
-			echo "$$file is stale; run 'make generate' in the sing-ebpf repository" >&2; \
+			echo "$$file is stale; run 'make generate' in the mihomo-ebpf module" >&2; \
 			case "$$file" in \
-				*.txt) diff -u "$$temporary/$$file" "$$file" >&2 || true ;; \
+				*.txt) diff -u "$$file" "$$temporary/$$file" >&2 || true ;; \
 				*) cmp "$$temporary/$$file" "$$file" >&2 || true ;; \
 			esac; \
 			exit 1; \

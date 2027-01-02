@@ -66,8 +66,8 @@ Only regenerating the BPF objects requires the pinned Android NDK r29
 Clang 21 toolchain:
 
 ```bash
-make -C common/ebpf generate ANDROID_NDK_HOME=/path/to/android-ndk-r29
-make -C common/ebpf check ANDROID_NDK_HOME=/path/to/android-ndk-r29
+make -C mihomo-ebpf generate ANDROID_NDK_HOME=/path/to/android-ndk-r29
+make -C mihomo-ebpf check ANDROID_NDK_HOME=/path/to/android-ndk-r29
 ```
 
 See [validation results](ebpf-validation.md) for the tested kernels and limits.
@@ -330,7 +330,8 @@ netd's come back only when netd attaches again, normally at the next boot.
 SELinux must permit BPF map/program creation, cgroup attach, and socket
 operations for the mihomo domain. On restricted Android builds the feature is
 usually only usable from a root or Magisk-provided service context. Run
-`common/ebpf/check-kernel.sh` on the device before debugging startup failures.
+the `ebpf-probe` binary from `mihomo-ebpf/cmd/ebpf-probe` on the device before
+debugging startup failures. Build it with `with_ebpf` for the device architecture.
 
 ## Containers
 
@@ -387,18 +388,18 @@ does not depend on stale pinned objects.
 
 ## Privileged integration tests
 
-The `privileged-integration` job in `.github/workflows/ebpf.yml` probes
-the runner with `common/ebpf/check-kernel.sh` and marks the job SKIP when
-required BPF/cgroup features cannot be proven. GitHub-hosted runners are
-expected to SKIP because the probe cannot distinguish cgroup sockaddr attach
-subtypes without a real load. Run the real suite on a self-hosted Linux
-runner with cgroup v2, root access, and bpftool:
+The `privileged-integration` job in `.github/workflows/ebpf.yml` runs the
+backend's `ebpf-probe` and skips runners that cannot load the required BPF
+objects. On a Linux host with cgroup v2 and root access, build the probe and
+run the backend and listener suites from the repository root:
 
 ```bash
-bash common/ebpf/check-kernel.sh --mode all --cgroup /sys/fs/cgroup
-SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 go test -count=1 \
-  -tags "with_gvisor with_ebpf ebpf_integration" \
-  ./common/ebpf/... -run Integration
+(cd mihomo-ebpf && go build -tags with_ebpf -o /tmp/ebpf-probe ./cmd/ebpf-probe)
+sudo /tmp/ebpf-probe -mode all -cgroup /sys/fs/cgroup
+(cd mihomo-ebpf && sudo -E env SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 \
+  go test -count=1 -tags 'with_ebpf ebpf_integration' ./...)
+sudo -E env SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 go test -count=1 \
+  -tags 'with_gvisor with_ebpf ebpf_integration' ./listener/sing_ebpf -run Integration
 ```
 
 The suite creates temporary cgroups, loads programs, attaches traffic
@@ -409,7 +410,7 @@ same host, verify `bpftool prog show`, `bpftool map show`, and
 ## Keeping the generated objects honest
 
 The kernel programs are compiled ahead of time and their objects are committed
-under `common/ebpf/internal/bpfgen`. Nothing that consumes them recompiles
+under `mihomo-ebpf/internal/bpfgen`. Nothing that consumes them recompiles
 them: `go test -tags with_ebpf` and the release `go build` both embed whatever
 is in the tree. A `.bpf.c` edited without a regenerate therefore produces a
 binary running the previous kernel program while the source says otherwise.
@@ -418,7 +419,7 @@ binary running the previous kernel program while the source says otherwise.
 directory and diffs, including `manifest.txt`, which records the exact Clang
 build the committed objects came from -- so a toolchain that drifts fails
 loudly rather than silently producing different programs. The `generate-check`
-job in `.github/workflows/ebpf.yml` runs it whenever `common/ebpf/**` changes.
+job in `.github/workflows/ebpf.yml` runs it whenever `mihomo-ebpf/**` changes.
 
 Regenerating locally needs that same toolchain:
 

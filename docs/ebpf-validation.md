@@ -37,15 +37,24 @@ These are kernel loading, attachment and packet tests, not a router throughput b
 Generate and verify the tracked objects with the same compiler:
 
 ```sh
-make -C common/ebpf generate ANDROID_NDK_HOME=/path/to/android-ndk-r29
-make -C common/ebpf check ANDROID_NDK_HOME=/path/to/android-ndk-r29
+make -C mihomo-ebpf generate ANDROID_NDK_HOME=/path/to/android-ndk-r29
+make -C mihomo-ebpf check ANDROID_NDK_HOME=/path/to/android-ndk-r29
 ```
 
-Build the privileged tests as a static Linux arm64 binary for Android:
+In the current tree, run backend tests from `mihomo-ebpf` with
+`go test -tags with_ebpf ./...`. CI compiles the privileged suite even when
+its runner cannot load BPF objects. To run that suite on a capable Linux host,
+set `SING_BOX_EBPF_INTEGRATION=1` and run
+`go test -tags 'with_ebpf ebpf_integration' ./...` from the backend module.
+The capability probe is `go run -tags with_ebpf ./cmd/ebpf-probe`; it loads
+and closes test objects without attaching them.
+
+To test on Android, build the backend core tests as a static Linux arm64 binary.
+Historical results below refer to the retired `common/ebpf` suite.
 
 ```sh
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c \
-  -tags 'with_ebpf ebpf_integration' -o /tmp/mihomo-ebpf.test ./common/ebpf
+(cd mihomo-ebpf && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c \
+  -tags 'with_ebpf ebpf_integration' -o /tmp/mihomo-ebpf.test ./internal/core)
 adb push /tmp/mihomo-ebpf.test /data/local/tmp/mihomo-ebpf.test
 ```
 

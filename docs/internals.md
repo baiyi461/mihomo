@@ -69,7 +69,7 @@ TC assignment 的有界回收和诊断暂未移植：上游的新清扫器依赖
 [CHIZI-0618/sing-ebpf](https://github.com/CHIZI-0618/sing-ebpf)。本分支继续保留内置后端。下文的 `4af7ae48`
 是初始移植基线，并非当前后端完整同步的版本号。
 
-eBPF 后端以 [CHIZI-0618/sing-box](https://github.com/CHIZI-0618/sing-box) 的 `testing-ebpf-tc-rewrite` 分支为准。该分支会 force-push 重写历史，所以同步时按 `common/ebpf/internal/bpfgen/manifest.txt` 里的源文件哈希和目录树对比，不看 commit 祖先。当前已同步到 `4af7ae48`，比 TanakaLun 分支多出这几个修复：
+eBPF 后端以 [CHIZI-0618/sing-box](https://github.com/CHIZI-0618/sing-box) 的 `testing-ebpf-tc-rewrite` 分支为准。该分支会 force-push 重写历史，所以同步时按 `mihomo-ebpf/internal/bpfgen/manifest.txt` 里的源文件哈希和目录树对比，不看 commit 祖先。当前已同步到 `4af7ae48`，比 TanakaLun 分支多出这几个修复：
 
 - **自身流量误判**（`58cd212d`）：开启进程跟踪后 UID 策略位也写进 cookie 表，原来任何被跟踪的 socket 都会被当成 mihomo 自身而绕过；现在必须带 `SELF_BYPASS` 位才算，exclude 模式下的元数据取反也一并修正。
 - **cgroup token 分配**（`9f798e09`）：按协议走两条静态 map 路径，避开部分内核 verifier 对动态 map 指针的拒绝。
