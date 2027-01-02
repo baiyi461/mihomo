@@ -93,6 +93,17 @@ func withoutInPlaceUpdatableFields(options EBPFOption) EBPFOption {
 	return options
 }
 
+// RefreshRulePolicy updates the compiled static rule prefix in the running listener.
+func (e *EBPF) RefreshRulePolicy(ruleMode bool) error {
+	if e == nil || e.l == nil {
+		return nil
+	}
+	if refresher, ok := e.l.(interface{ RefreshRulePolicy(bool) error }); ok {
+		return refresher.RefreshRulePolicy(ruleMode)
+	}
+	return nil
+}
+
 // Update implements the listener registry's in-place update. Rebuilding this
 // inbound destroys every kernel map it owns -- the cgroup redirect table, the
 // shared flow table, the TC assignment map, the UDP recovery table -- so every

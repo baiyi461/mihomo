@@ -114,6 +114,7 @@ type CgroupBackend struct {
 	hostIPv6MapFD         int
 	bypassIPv4CIDR        []netip.Prefix
 	bypassIPv6CIDR        []netip.Prefix
+	bypassPortEntries     []tcPortPolicyEntry
 	hostIPv4              []netip.Prefix
 	hostIPv6              []netip.Prefix
 	cgroupPath            string
@@ -292,6 +293,7 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		dnsMode:              policy.local.DNSMode,
 		bypassPrivateAddress: policy.local.BypassPrivateAddress,
 		udpTimeoutSeconds:    udpTimeoutSeconds,
+		bypassPortEntries:    append([]tcPortPolicyEntry(nil), policy.localBypassPortEntries...),
 	}
 	if err = populateCompiledPolicyMaps(policyMapTargets{
 		LocalForceIPv6: runtimeState.maps["cgroup_local_force_ipv6"],

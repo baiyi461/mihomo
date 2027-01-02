@@ -70,6 +70,16 @@
 #define SB_TC_SOCKET_POLICY_BYPASS 1U
 #define SB_TC_SOCKET_POLICY_INTERCEPT 2U
 
+// Port-map values: 1 keeps the existing pass/bypass behavior, 3 drops the
+// flow only when it would otherwise be selected and no pass exception applies.
+#define SB_TC_PORT_ACTION_NONE 0U
+#define SB_TC_PORT_ACTION_BYPASS 1U
+#define SB_TC_PORT_ACTION_DROP_IF_SELECTED 3U
+
+#define SB_TC_SELECT_PASS 0U
+#define SB_TC_SELECT_PROXY 1U
+#define SB_TC_SELECT_DROP 2U
+
 #define SB_TC_DNS_HIJACK 0U
 #define SB_TC_DNS_RESPECT_POLICY 1U
 #define SB_TC_DNS_OFF 2U
@@ -354,13 +364,21 @@ INLINE __u32 socket_metadata(__u64 socket_cookie) {
     return metadata != 0 ? *metadata : 0U;
 }
 
-INLINE bool port_bypassed(const struct sb_tc_control *control,
+INLINE __u8 port_action(const struct sb_tc_control *control,
     const struct sb_tc_assign_key *flow, bool shared) {
     __u32 flag = shared ? SB_TC_FLAG_SHARED_BYPASS_PORT : SB_TC_FLAG_LOCAL_BYPASS_PORT;
-    if ((control->flags & flag) == 0U) return false;
+    if ((control->flags & flag) == 0U) return SB_TC_PORT_ACTION_NONE;
     struct sb_tc_port_key key = {.protocol = flow->protocol, .port = flow->destination_port};
-    if (shared) return map_lookup(&tc_shared_bypass_port, &key) != 0;
-    return map_lookup(&tc_local_bypass_port, &key) != 0;
+    if (shared) {
+        __u8 *value = map_lookup(&tc_shared_bypass_port, &key);
+        if (value == 0) return SB_TC_PORT_ACTION_NONE;
+        if (*value == SB_TC_PORT_ACTION_DROP_IF_SELECTED) return SB_TC_PORT_ACTION_DROP_IF_SELECTED;
+        return SB_TC_PORT_ACTION_BYPASS;
+    }
+    __u8 *value = map_lookup(&tc_local_bypass_port, &key);
+    if (value == 0) return SB_TC_PORT_ACTION_NONE;
+    if (*value == SB_TC_PORT_ACTION_DROP_IF_SELECTED) return SB_TC_PORT_ACTION_DROP_IF_SELECTED;
+    return SB_TC_PORT_ACTION_BYPASS;
 }
 
 INLINE bool dns_selected(__u8 protocol, __u16 destination_port, __u16 mode) {
@@ -487,33 +505,39 @@ INLINE bool shared_source_selected(const struct sb_tc_control *control,
     return source_address_matches(control, flow, true) || source_mac_matches(control, source_mac, true);
 }
 
-INLINE bool local_selected(struct __sk_buff *skb, const struct sb_tc_control *control,
+INLINE __u8 local_selected(struct __sk_buff *skb, const struct sb_tc_control *control,
     const struct sb_tc_assign_key *key, __u32 socket_metadata_value) {
-    if (key->family == AF_INET_VALUE ? local_force_v4(key->destination_addr) : local_force_v6(key->destination_addr)) return true;
-    if (must_intercept_fakeip(control, key)) return true;
-    if (dns_bypassed(key->protocol, key->destination_port, control->local_dns_mode)) return false;
-    if (dns_selected(key->protocol, key->destination_port, control->local_dns_mode)) return true;
-    if ((socket_metadata_value & SB_EBPF_SOCKET_METADATA_POLICY_BYPASS) != 0U) return false;
-    if ((socket_metadata_value & SB_EBPF_SOCKET_METADATA_POLICY_INTERCEPT) == 0U && uid_bypassed(skb, control)) return false;
-    if (key->destination_port == 53U && control->local_dns_mode == SB_TC_DNS_RESPECT_POLICY) return true;
-    if (port_bypassed(control, key, false)) return false;
-    if (host_destination(control, key)) return false;
-    if ((control->flags & SB_TC_FLAG_LOCAL_BYPASS_PRIVATE) != 0U && private_destination(key)) return false;
-    return !bypass_destination(control, key, false);
+    if (key->family == AF_INET_VALUE ? local_force_v4(key->destination_addr) : local_force_v6(key->destination_addr)) return SB_TC_SELECT_PROXY;
+    if (must_intercept_fakeip(control, key)) return SB_TC_SELECT_PROXY;
+    if (dns_bypassed(key->protocol, key->destination_port, control->local_dns_mode)) return SB_TC_SELECT_PASS;
+    if (dns_selected(key->protocol, key->destination_port, control->local_dns_mode)) return SB_TC_SELECT_PROXY;
+    if ((socket_metadata_value & SB_EBPF_SOCKET_METADATA_POLICY_BYPASS) != 0U) return SB_TC_SELECT_PASS;
+    if ((socket_metadata_value & SB_EBPF_SOCKET_METADATA_POLICY_INTERCEPT) == 0U && uid_bypassed(skb, control)) return SB_TC_SELECT_PASS;
+    if (key->destination_port == 53U && control->local_dns_mode == SB_TC_DNS_RESPECT_POLICY) return SB_TC_SELECT_PROXY;
+    __u8 action = port_action(control, key, false);
+    if (action == SB_TC_PORT_ACTION_BYPASS) return SB_TC_SELECT_PASS;
+    if (host_destination(control, key)) return SB_TC_SELECT_PASS;
+    if ((control->flags & SB_TC_FLAG_LOCAL_BYPASS_PRIVATE) != 0U && private_destination(key)) return SB_TC_SELECT_PASS;
+    if (bypass_destination(control, key, false)) return SB_TC_SELECT_PASS;
+    if (action == SB_TC_PORT_ACTION_DROP_IF_SELECTED) return SB_TC_SELECT_DROP;
+    return SB_TC_SELECT_PROXY;
 }
 
-INLINE bool shared_selected(const struct sb_tc_control *control,
+INLINE __u8 shared_selected(const struct sb_tc_control *control,
     const struct sb_tc_assign_key *key, const __u8 source_mac[6]) {
-    if (key->family == AF_INET_VALUE ? shared_force_v4(key->destination_addr) : shared_force_v6(key->destination_addr)) return true;
-    if (must_intercept_fakeip(control, key)) return true;
-    if (dns_bypassed(key->protocol, key->destination_port, control->shared_dns_mode)) return false;
-    if (dns_selected(key->protocol, key->destination_port, control->shared_dns_mode)) return true;
-    if (!shared_source_selected(control, key, source_mac)) return false;
-    if (key->destination_port == 53U && control->shared_dns_mode == SB_TC_DNS_RESPECT_POLICY) return true;
-    if (port_bypassed(control, key, true)) return false;
-    if (host_destination(control, key)) return false;
-    if ((control->flags & SB_TC_FLAG_SHARED_BYPASS_PRIVATE) != 0U && private_destination(key)) return false;
-    return !bypass_destination(control, key, true);
+    if (key->family == AF_INET_VALUE ? shared_force_v4(key->destination_addr) : shared_force_v6(key->destination_addr)) return SB_TC_SELECT_PROXY;
+    if (must_intercept_fakeip(control, key)) return SB_TC_SELECT_PROXY;
+    if (dns_bypassed(key->protocol, key->destination_port, control->shared_dns_mode)) return SB_TC_SELECT_PASS;
+    if (dns_selected(key->protocol, key->destination_port, control->shared_dns_mode)) return SB_TC_SELECT_PROXY;
+    if (!shared_source_selected(control, key, source_mac)) return SB_TC_SELECT_PASS;
+    if (key->destination_port == 53U && control->shared_dns_mode == SB_TC_DNS_RESPECT_POLICY) return SB_TC_SELECT_PROXY;
+    __u8 action = port_action(control, key, true);
+    if (action == SB_TC_PORT_ACTION_BYPASS) return SB_TC_SELECT_PASS;
+    if (host_destination(control, key)) return SB_TC_SELECT_PASS;
+    if ((control->flags & SB_TC_FLAG_SHARED_BYPASS_PRIVATE) != 0U && private_destination(key)) return SB_TC_SELECT_PASS;
+    if (bypass_destination(control, key, true)) return SB_TC_SELECT_PASS;
+    if (action == SB_TC_PORT_ACTION_DROP_IF_SELECTED) return SB_TC_SELECT_DROP;
+    return SB_TC_SELECT_PROXY;
 }
 
 INLINE bool parse_ethernet(void *data, void *data_end, __u16 *protocol, __u32 *l3_offset, __u8 source_mac[6]) {
@@ -576,7 +600,13 @@ INLINE int fill_ipv4_key_extended(void *data, void *data_end, __u32 l3_offset,
     if (service_port(ip->protocol, source_port, destination_port)) return SB_TC_PARSE_PASS;
     __u8 destination[4];
     __builtin_memcpy(destination, &ip->destination, 4U);
-    if (sb_ebpf_ipv4_safety_bypass(destination)) return SB_TC_PARSE_PASS;
+    if (sb_ebpf_ipv4_safety_bypass(destination) &&
+        !sb_ebpf_must_intercept_fakeip_ipv4(
+            destination,
+            control->flags,
+            SB_TC_FLAG_FAKEIP_IPV4,
+            control->fakeip_ipv4_prefix,
+            control->fakeip_ipv4_mask)) return SB_TC_PARSE_PASS;
     if (flags != 0) *flags = tcp_flags(ports, data_end, ip->protocol);
     __builtin_memset(key, 0, sizeof(*key));
     key->family = AF_INET_VALUE;
@@ -630,8 +660,14 @@ INLINE int fill_ipv6_key_extended(void *data, void *data_end, __u32 l3_offset,
         source_port = network_order16(ports->source);
         destination_port = network_order16(ports->destination);
     }
-    if (service_port(protocol, source_port, destination_port) ||
-        sb_ebpf_ipv6_safety_bypass(ip->destination)) return SB_TC_PARSE_PASS;
+    if (service_port(protocol, source_port, destination_port)) return SB_TC_PARSE_PASS;
+    if (sb_ebpf_ipv6_safety_bypass(ip->destination) &&
+        !sb_ebpf_must_intercept_fakeip_ipv6(
+            ip->destination,
+            control->flags,
+            SB_TC_FLAG_FAKEIP_IPV6,
+            control->fakeip_ipv6_prefix,
+            control->fakeip_ipv6_mask)) return SB_TC_PARSE_PASS;
     if (flags != 0) *flags = tcp_flags(ports, data_end, protocol);
     __builtin_memset(key, 0, sizeof(*key));
     key->family = AF_INET6_VALUE;
@@ -719,7 +755,13 @@ INLINE bool fill_ipv4_key(void *data, void *data_end, __u32 l3_offset,
     if (service_port(ip->protocol, source_port, destination_port)) return false;
     __u8 destination[4];
     __builtin_memcpy(destination, &ip->destination, 4U);
-    if (sb_ebpf_ipv4_safety_bypass(destination)) return false;
+    if (sb_ebpf_ipv4_safety_bypass(destination) &&
+        !sb_ebpf_must_intercept_fakeip_ipv4(
+            destination,
+            control->flags,
+            SB_TC_FLAG_FAKEIP_IPV4,
+            control->fakeip_ipv4_prefix,
+            control->fakeip_ipv4_mask)) return false;
     __builtin_memset(key, 0, sizeof(*key));
     key->family = AF_INET_VALUE;
     key->protocol = ip->protocol;
@@ -764,8 +806,14 @@ NOINLINE bool fill_ipv6_key(void *data, void *data_end, __u32 l3_offset,
     if ((void *)(ports + 1) > data_end) return false;
     __u16 source_port = network_order16(ports->source);
     __u16 destination_port = network_order16(ports->destination);
-    if (service_port(protocol, source_port, destination_port) ||
-        sb_ebpf_ipv6_safety_bypass(ip->destination)) return false;
+    if (service_port(protocol, source_port, destination_port)) return false;
+    if (sb_ebpf_ipv6_safety_bypass(ip->destination) &&
+        !sb_ebpf_must_intercept_fakeip_ipv6(
+            ip->destination,
+            control->flags,
+            SB_TC_FLAG_FAKEIP_IPV6,
+            control->fakeip_ipv6_prefix,
+            control->fakeip_ipv6_mask)) return false;
     __builtin_memset(key, 0, sizeof(*key));
     key->family = AF_INET6_VALUE;
     key->protocol = protocol;
@@ -1071,7 +1119,9 @@ INLINE int local_egress_mark(struct __sk_buff *skb, bool ethernet, bool track_pr
     } else if (!parse_flow(skb, control, SB_TC_FLAG_LOCAL_IPV6, ethernet, &key, source_mac)) {
         return TC_ACT_UNSPEC;
     }
-    if (!local_selected(skb, control, &key, socket_metadata_value)) return TC_ACT_UNSPEC;
+    __u8 selection = local_selected(skb, control, &key, socket_metadata_value);
+    if (selection == SB_TC_SELECT_DROP) return TC_ACT_SHOT;
+    if (selection != SB_TC_SELECT_PROXY) return TC_ACT_UNSPEC;
     if (isolated)
         return redirect_isolated(skb, control, &key, track_process ? socket_cookie : 0U,
             SB_TC_PATH_DELIVERY | (ethernet ? SB_TC_RETURN_ETHERNET : 0U) | assignment_record(&key, tcp_flag_byte));
@@ -1114,7 +1164,9 @@ INLINE int shared_ingress(struct __sk_buff *skb, bool ethernet, bool isolated) {
         (control->flags & (SB_TC_FLAG_INCLUDE_SOURCE_MAC | SB_TC_FLAG_EXCLUDE_SOURCE_MAC)) != 0U) {
         return TC_ACT_UNSPEC;
     }
-    if (!shared_selected(control, &key, source_mac)) return TC_ACT_UNSPEC;
+    __u8 selection = shared_selected(control, &key, source_mac);
+    if (selection == SB_TC_SELECT_DROP) return TC_ACT_SHOT;
+    if (selection != SB_TC_SELECT_PROXY) return TC_ACT_UNSPEC;
     if (isolated)
         return redirect_isolated(skb, control, &key, 0U, SB_TC_PATH_SHARED |
             (ethernet ? SB_TC_RETURN_ETHERNET : 0U) | assignment_record(&key, tcp_flag_byte));
@@ -1149,7 +1201,9 @@ INLINE int shared_ingress_legacy(struct __sk_buff *skb, bool ethernet, bool isol
         (control->flags & (SB_TC_FLAG_INCLUDE_SOURCE_MAC | SB_TC_FLAG_EXCLUDE_SOURCE_MAC)) != 0U) {
         return TC_ACT_UNSPEC;
     }
-    if (!shared_selected(control, &key, source_mac)) return TC_ACT_UNSPEC;
+    __u8 selection = shared_selected(control, &key, source_mac);
+    if (selection == SB_TC_SELECT_DROP) return TC_ACT_SHOT;
+    if (selection != SB_TC_SELECT_PROXY) return TC_ACT_UNSPEC;
     if (isolated)
         return redirect_isolated(skb, control, &key, 0U, SB_TC_PATH_SHARED |
             (ethernet ? SB_TC_RETURN_ETHERNET : 0U) | assignment_record(&key, tcp_flag_byte));
@@ -1184,7 +1238,9 @@ INLINE int shared_ingress_udp(struct __sk_buff *skb, bool ethernet, bool isolate
         (control->flags & (SB_TC_FLAG_INCLUDE_SOURCE_MAC | SB_TC_FLAG_EXCLUDE_SOURCE_MAC)) != 0U) {
         return TC_ACT_UNSPEC;
     }
-    if (!shared_selected(control, &key, source_mac)) return TC_ACT_UNSPEC;
+    __u8 selection = shared_selected(control, &key, source_mac);
+    if (selection == SB_TC_SELECT_DROP) return TC_ACT_SHOT;
+    if (selection != SB_TC_SELECT_PROXY) return TC_ACT_UNSPEC;
     if (isolated)
         return redirect_isolated(skb, control, &key, 0U, SB_TC_PATH_SHARED |
             (ethernet ? SB_TC_RETURN_ETHERNET : 0U) | assignment_record(&key, tcp_flag_byte));

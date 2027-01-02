@@ -3,6 +3,7 @@
 package ebpf
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 
@@ -157,6 +158,61 @@ func (b *SharedNetworkBackend) UpdateCompiledBypassCIDR(policy BypassCIDRPolicy)
 		return false, err
 	}
 	return changed, nil
+}
+
+func (b *SharedNetworkBackend) UpdateCompiledBypassPortPolicy(ranges []PortRange) (bool, error) {
+	if b == nil {
+		return false, errBackendClosed
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	if err := b.requireUsableLocked(); err != nil {
+		return false, err
+	}
+	if b.control.DNSMode != DNSModeOff {
+		ranges = excludeDNSPortRange(ranges)
+	}
+	entries, err := compilePortPolicy(
+		ranges,
+		b.control.Flags&sharedNetworkFlagTCP != 0,
+		b.control.Flags&sharedNetworkFlagUDP != 0,
+		true,
+	)
+	if err != nil {
+		return false, err
+	}
+	previous := b.bypassPortEntries
+	mapInstance := b.runtime.maps["shared_bypass_port"]
+	changed, err := replacePortPolicyMap(mapInstance, previous, entries)
+	if err != nil {
+		if policyRollbackFailed(err) {
+			return false, b.invalidateLocked("bypass port policy", err)
+		}
+		return false, err
+	}
+	if !changed {
+		return false, nil
+	}
+	previousFlags := b.control.Flags
+	if len(entries) > 0 {
+		b.control.Flags |= sharedNetworkFlagBypassPort
+	} else {
+		b.control.Flags &^= sharedNetworkFlagBypassPort
+	}
+	if b.control.Flags != previousFlags {
+		if err = b.updateControl(); err != nil {
+			b.control.Flags = previousFlags
+			_, mapRollbackErr := replacePortPolicyMap(mapInstance, entries, previous)
+			controlRollbackErr := b.updateControl()
+			rollbackErr := errors.Join(mapRollbackErr, controlRollbackErr)
+			if rollbackErr != nil {
+				return false, b.invalidateLocked("bypass port control", policyUpdateError(err, rollbackErr))
+			}
+			return false, E.Cause(err, "update shared-network bypass port control")
+		}
+	}
+	b.bypassPortEntries = append([]tcPortPolicyEntry(nil), entries...)
+	return true, nil
 }
 
 func (b *SharedNetworkBackend) BypassCIDRCount() (int, int) {

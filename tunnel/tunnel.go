@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -59,7 +59,8 @@ var (
 
 	// Outbound Rule. SetMode writes it from the REST API and the executor while
 	// connection goroutines read it, so it is atomic like findProcessMode below.
-	mode = atomic.NewInt32Enum(Rule)
+	mode          = atomic.NewInt32Enum(Rule)
+	rulePolicyMux sync.Mutex
 
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
@@ -70,8 +71,6 @@ var (
 	sniffingEnable    = false
 
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
-
-	countryCodeRegex = regexp.MustCompile(`(?i)^[A-Z]{2}$`)
 )
 
 type tunnel struct{}
@@ -199,11 +198,41 @@ func NatTable() C.NatTable {
 
 // Rules return all rules
 func Rules() []C.Rule {
-	return rules
+	configMux.RLock()
+	defer configMux.RUnlock()
+	return slices.Clone(rules)
+}
+
+func (tunnel) Rules() []C.Rule {
+	return Rules()
+}
+
+func (tunnel) RuleModeEnabled() bool {
+	return Mode() == Rule
 }
 
 func Listeners() map[string]C.InboundListener {
-	return listeners
+	configMux.RLock()
+	defer configMux.RUnlock()
+	return maps.Clone(listeners)
+}
+
+func RefreshRulePolicies() error {
+	rulePolicyMux.Lock()
+	defer rulePolicyMux.Unlock()
+	return refreshRulePolicies(Mode() == Rule)
+}
+
+func refreshRulePolicies(ruleMode bool) error {
+	var errs []error
+	for name, listener := range Listeners() {
+		if refresher, ok := listener.(interface{ RefreshRulePolicy(bool) error }); ok {
+			if err := refresher.RefreshRulePolicy(ruleMode); err != nil {
+				errs = append(errs, fmt.Errorf("refresh static rule policy for listener %q: %w", name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // UpdateRules handle update rules
@@ -263,9 +292,29 @@ func Mode() TunnelMode {
 	return mode.Load()
 }
 
-// SetMode change the mode of tunnel
-func SetMode(m TunnelMode) {
+// SetMode keeps the static DIRECT fast path inside rule mode. Remove it
+// before leaving rule mode and install it only after entering rule mode.
+func SetMode(m TunnelMode) error {
+	rulePolicyMux.Lock()
+	defer rulePolicyMux.Unlock()
+	previous := Mode()
+	if previous == m {
+		return nil
+	}
+	if previous == Rule {
+		if err := refreshRulePolicies(false); err != nil {
+			return errors.Join(err, refreshRulePolicies(true))
+		}
+	}
 	mode.Store(m)
+	if m == Rule {
+		// If offload fails, keep rule mode: the core can always match the
+		// remaining rules, and the listener can retry the failed refresh.
+		if err := refreshRulePolicies(true); err != nil {
+			return fmt.Errorf("switched to rule mode, but failed to install static rule policy: %w", err)
+		}
+	}
+	return nil
 }
 
 func FindProcessMode() process.FindProcessMode {
@@ -317,10 +366,9 @@ func ebpfBypassedDirect(metadata *C.Metadata, decidedMode TunnelMode) (C.Proxy, 
 	if decidedMode != Rule {
 		return nil, false
 	}
-	// The address check is an early-out rather than a guard: a cleared DstIP --
-	// what preHandleMetadata leaves behind once a fake-ip maps back to its domain
-	// -- carries no address family, so the lookup below could not match it anyway.
-	if metadata.Type != C.TUN || !metadata.DstIP.IsValid() {
+	// FakeIP destinations must stay in the normal mapping/rule path even if an
+	// overlapping bypass prefix was published by another component.
+	if metadata.Type != C.TUN || !metadata.DstIP.IsValid() || resolver.IsFakeIP(metadata.DstIP) {
 		return nil, false
 	}
 	if !resolver.EBPFBypassedDirect(metadata.DstIP) {
@@ -392,6 +440,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedM
 	}
 	var (
 		resolved             bool
+		classificationIP     bool
 		attemptProcessLookup = metadata.Type != C.INNER
 	)
 
@@ -407,10 +456,11 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedM
 				defer cancel()
 				ip, err := resolver.ResolveIP(ctx, metadata.Host)
 				if err != nil {
-					log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
+					log.Debugln("[DNS] resolve %s for IP rule error: %s", metadata.Host, err.Error())
 				} else {
-					log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
+					log.Debugln("[DNS] %s --> %s for IP rule", metadata.Host, ip.String())
 					metadata.DstIP = ip
+					classificationIP = true
 				}
 				resolved = true
 			}
@@ -477,6 +527,11 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, decidedM
 	// Rule
 	default:
 		proxy, rule, err = match(metadata, helper)
+	}
+	if classificationIP {
+		// The classifier answer is not the dial destination. DIRECT uses its
+		// own resolver; other outbounds retain the hostname for their own DNS.
+		metadata.DstIP = netip.Addr{}
 	}
 	return
 }
@@ -547,12 +602,9 @@ func handleUDPConn(packet C.PacketAdapter) {
 			}
 			logMetadata(metadata, rule, decidedMode, rawPc)
 
-			// recover info to dialMetadata for smart
-			dialMetadata.Host = metadata.Host
-
 			pc := rawPc
 			if proxy.Type() != C.Dns {
-				pc = statistic.NewUDPTracker(rawPc, statistic.DefaultManager, dialMetadata, rule, 0, 0, true)
+				pc = statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata.Clone(), rule, 0, 0, true)
 			}
 
 			sender.AddMapping(originMetadata, dialMetadata)
@@ -644,6 +696,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 			}
 		}
 	}
+	if dialMetadata.DNSMode == C.DNSMapping && dialMetadata.DstIP.IsValid() {
+		dialMetadata = dialMetadata.Pure()
+	}
 
 	var peekBytes []byte
 	var peekLen int
@@ -689,11 +744,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}
 	logMetadata(metadata, rule, decidedMode, remoteConn)
 
-	// recover info to dialMetadata for smart
-	dialMetadata.Host = metadata.Host
-
 	if proxy.Type() != C.Dns {
-		remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, dialMetadata, rule, int64(peekLen), 0, true)
+		remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata.Clone(), rule, int64(peekLen), 0, true)
 	}
 	defer func(remoteConn C.Conn) {
 		_ = remoteConn.Close()
@@ -752,20 +804,8 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					continue
 				}
 
-				// set target for Smart gorup nodes selected
-				if smartRuleType(rule.RuleType()) {
-					if rule.RuleType() != C.GEOIP || !countryCodeRegex.MatchString(rule.Payload()) {
-						metadata.SmartTarget = fmt.Sprintf("%s [%s]", rule.RuleType().String(), rule.Payload())
-					}
-				}
-
-				smart := false
-
 				// parse multi-layer nesting
 				for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
-					if adapter.Type() == C.Smart {
-						smart = true
-					}
 					if adapter.Type() == C.Pass {
 						log.Debugln("%s match Pass rule", adapter.Name())
 						continue GetRules
@@ -776,12 +816,6 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 						rematchRule = rule
 						break GetRules
 					}
-				}
-
-				if !smart {
-					metadata.SmartTarget = ""
-				} else {
-					metadata.SmartBlock = "normal"
 				}
 
 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
@@ -860,8 +894,4 @@ func retry[T any](ctx context.Context, ft func(context.Context) (T, error), fe f
 		}
 	}
 	return
-}
-
-func smartRuleType(rt C.RuleType) bool {
-	return C.SmartRuleTypes[rt]
 }

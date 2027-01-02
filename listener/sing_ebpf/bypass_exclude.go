@@ -12,12 +12,18 @@ import (
 // enabled scope must win over the union of their bypasses. Kernel bypass maps
 // stay scope-specific; their independent force tables decide per packet.
 func (i *Inbound) excludeForcedPrefixes(prefixes []netip.Prefix) []netip.Prefix {
-	if len(i.localBypassExclude) == 0 && len(i.sharedBypassExclude) == 0 {
+	if len(i.localBypassExclude) == 0 && len(i.sharedBypassExclude) == 0 &&
+		!i.fakeIPIPv4Prefix.IsValid() && !i.fakeIPIPv6Prefix.IsValid() {
 		return prefixes
 	}
 	var builder netipx.IPSetBuilder
 	for _, prefix := range prefixes {
 		builder.AddPrefix(prefix)
+	}
+	for _, prefix := range []netip.Prefix{i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix} {
+		if prefix.IsValid() {
+			builder.RemovePrefix(prefix.Masked())
+		}
 	}
 	for _, scope := range []struct {
 		enabled  bool

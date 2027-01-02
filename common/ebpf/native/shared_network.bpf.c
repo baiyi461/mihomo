@@ -175,9 +175,17 @@ NOINLINE int ingress_ipv4(
     __builtin_memcpy(scratch->original.original_addr, &ip->destination, 4U);
     __u8 dns_policy = shared_dns_policy(
         ip->protocol, source_port, destination_port, control);
+    bool force_fakeip = sb_ebpf_must_intercept_fakeip_ipv4(
+        scratch->original.original_addr,
+        control->flags,
+        SB_SHARED_FLAG_FAKEIP_IPV4,
+        control->fakeip_ipv4_prefix,
+        control->fakeip_ipv4_mask);
     if (!dhcp_packet(scratch->original.protocol, source_port, destination_port) &&
-        !sb_ebpf_ipv4_safety_bypass(scratch->original.original_addr) &&
-        shared_force_v4(scratch->original.original_addr)) dns_policy = SB_SHARED_POLICY_PROXY;
+        (force_fakeip || (!sb_ebpf_ipv4_safety_bypass(scratch->original.original_addr) &&
+            shared_force_v4(scratch->original.original_addr)))) {
+        dns_policy = SB_SHARED_POLICY_PROXY;
+    }
     if (dns_policy == SB_SHARED_POLICY_BYPASS) {
         return SB_SHARED_ACT_CONTINUE;
     }
@@ -186,7 +194,11 @@ NOINLINE int ingress_ipv4(
     bool initial_syn = initial_tcp_syn(ip->protocol, ports, data_end, &tcp_sequence);
     bool cached = load_cached_token(scratch, initial_syn);
     if (!cached && dns_policy != SB_SHARED_POLICY_PROXY) {
-        if (!respect_source && load_cached_bypass(scratch, control, ip->protocol, initial_syn, tcp_sequence)) {
+        __u8 port_action = respect_source ? SB_SHARED_PORT_ACTION_NONE :
+            shared_port_action(ip->protocol, destination_port, control);
+        if (port_action != SB_SHARED_PORT_ACTION_DROP_IF_SELECTED &&
+            !respect_source &&
+            load_cached_bypass(scratch, control, ip->protocol, initial_syn, tcp_sequence)) {
             return SB_SHARED_ACT_CONTINUE;
         }
         if (!ipv4_client_selected(
@@ -197,7 +209,7 @@ NOINLINE int ingress_ipv4(
             return SB_SHARED_ACT_CONTINUE;
         }
         if (!respect_source) {
-            if (shared_port_bypassed(ip->protocol, destination_port, control)) {
+            if (port_action == SB_SHARED_PORT_ACTION_BYPASS) {
                 cache_bypass(scratch, control, ip->protocol, tcp_sequence);
                 return SB_SHARED_ACT_CONTINUE;
             }
@@ -212,6 +224,9 @@ NOINLINE int ingress_ipv4(
                     cache_bypass(scratch, control, ip->protocol, tcp_sequence);
                 }
                 return SB_SHARED_ACT_CONTINUE;
+            }
+            if (port_action == SB_SHARED_PORT_ACTION_DROP_IF_SELECTED) {
+                return TC_ACT_SHOT;
             }
         }
     }
@@ -422,9 +437,17 @@ NOINLINE int ingress_ipv6(
     __builtin_memcpy(scratch->original.original_addr, ip->destination, 16U);
     __u8 dns_policy = shared_dns_policy(
         protocol, source_port, destination_port, control);
+    bool force_fakeip = sb_ebpf_must_intercept_fakeip_ipv6(
+        scratch->original.original_addr,
+        control->flags,
+        SB_SHARED_FLAG_FAKEIP_IPV6,
+        control->fakeip_ipv6_prefix,
+        control->fakeip_ipv6_mask);
     if (!dhcp_packet(scratch->original.protocol, source_port, destination_port) &&
-        !sb_ebpf_ipv6_safety_bypass(scratch->original.original_addr) &&
-        shared_force_v6(scratch->original.original_addr)) dns_policy = SB_SHARED_POLICY_PROXY;
+        (force_fakeip || (!sb_ebpf_ipv6_safety_bypass(scratch->original.original_addr) &&
+            shared_force_v6(scratch->original.original_addr)))) {
+        dns_policy = SB_SHARED_POLICY_PROXY;
+    }
     if (dns_policy == SB_SHARED_POLICY_BYPASS) {
         return SB_SHARED_ACT_CONTINUE;
     }
@@ -433,7 +456,11 @@ NOINLINE int ingress_ipv6(
     bool initial_syn = initial_tcp_syn(protocol, ports, data_end, &tcp_sequence);
     bool cached = load_cached_token(scratch, initial_syn);
     if (!cached && dns_policy != SB_SHARED_POLICY_PROXY) {
-        if (!respect_source && load_cached_bypass(scratch, control, protocol, initial_syn, tcp_sequence)) {
+        __u8 port_action = respect_source ? SB_SHARED_PORT_ACTION_NONE :
+            shared_port_action(protocol, destination_port, control);
+        if (port_action != SB_SHARED_PORT_ACTION_DROP_IF_SELECTED &&
+            !respect_source &&
+            load_cached_bypass(scratch, control, protocol, initial_syn, tcp_sequence)) {
             return SB_SHARED_ACT_CONTINUE;
         }
         if (!ipv6_client_selected(scratch->source_mac.address, ip->source, control)) {
@@ -441,7 +468,7 @@ NOINLINE int ingress_ipv6(
             return SB_SHARED_ACT_CONTINUE;
         }
         if (!respect_source) {
-            if (shared_port_bypassed(protocol, destination_port, control)) {
+            if (port_action == SB_SHARED_PORT_ACTION_BYPASS) {
                 cache_bypass(scratch, control, protocol, tcp_sequence);
                 return SB_SHARED_ACT_CONTINUE;
             }
@@ -456,6 +483,9 @@ NOINLINE int ingress_ipv6(
                     cache_bypass(scratch, control, protocol, tcp_sequence);
                 }
                 return SB_SHARED_ACT_CONTINUE;
+            }
+            if (port_action == SB_SHARED_PORT_ACTION_DROP_IF_SELECTED) {
+                return TC_ACT_SHOT;
             }
         }
     }

@@ -25,6 +25,8 @@ type PolicyConfig struct {
 	ExcludeSourceMAC    []MACAddress
 	LocalBypassPort     []PortRange
 	SharedBypassPort    []PortRange
+	LocalAllowPortDrop  bool
+	SharedAllowPortDrop bool
 }
 
 // CompiledPolicy is an immutable policy snapshot shared by all eBPF data
@@ -43,8 +45,8 @@ type CompiledPolicy struct {
 	excludeSource           dualStackCIDRPrefixes
 	includeSourceMAC        []MACAddress
 	excludeSourceMAC        []MACAddress
-	localBypassPortEntries  []tcPortKey
-	sharedBypassPortEntries []tcPortKey
+	localBypassPortEntries  []tcPortPolicyEntry
+	sharedBypassPortEntries []tcPortPolicyEntry
 }
 
 func CompilePolicy(config PolicyConfig) (CompiledPolicy, error) {
@@ -76,11 +78,19 @@ func CompilePolicy(config PolicyConfig) (CompiledPolicy, error) {
 		len(config.ExcludeSourceMAC) > maxSharedSourceMACPolicyEntries {
 		return CompiledPolicy{}, E.New("eBPF source MAC policy exceeds map capacity")
 	}
-	localBypassPortEntries, err := compilePortPolicy(config.LocalBypassPort, config.EnableTCP, config.EnableUDP)
+	localBypassPorts := config.LocalBypassPort
+	if config.Local.DNSMode != DNSModeOff {
+		localBypassPorts = excludeDNSPortRange(localBypassPorts)
+	}
+	sharedBypassPorts := config.SharedBypassPort
+	if config.SharedDNSMode != DNSModeOff {
+		sharedBypassPorts = excludeDNSPortRange(sharedBypassPorts)
+	}
+	localBypassPortEntries, err := compilePortPolicy(localBypassPorts, config.EnableTCP, config.EnableUDP, config.LocalAllowPortDrop)
 	if err != nil {
 		return CompiledPolicy{}, E.Cause(err, "compile local eBPF port bypass policy")
 	}
-	sharedBypassPortEntries, err := compilePortPolicy(config.SharedBypassPort, config.EnableTCP, config.EnableUDP)
+	sharedBypassPortEntries, err := compilePortPolicy(sharedBypassPorts, config.EnableTCP, config.EnableUDP, config.SharedAllowPortDrop)
 	if err != nil {
 		return CompiledPolicy{}, E.Cause(err, "compile shared eBPF port bypass policy")
 	}
@@ -114,23 +124,75 @@ func CompilePolicy(config PolicyConfig) (CompiledPolicy, error) {
 	}, nil
 }
 
-func compilePortPolicy(ranges []PortRange, enableTCP, enableUDP bool) ([]tcPortKey, error) {
-	var entries []tcPortKey
+func compilePortPolicy(ranges []PortRange, enableTCP, enableUDP, allowDrop bool) ([]tcPortPolicyEntry, error) {
+	var entries []tcPortPolicyEntry
+	seen := make(map[tcPortKey]struct{})
+	protocols := enabledPortProtocols(enableTCP, enableUDP)
 	for _, portRange := range ranges {
 		if portRange.Start == 0 || portRange.Start > portRange.End {
-			return nil, E.New("invalid eBPF port bypass range")
+			return nil, E.New("invalid eBPF port policy range")
+		}
+		if portRange.Action != PortPolicyBypass && portRange.Action != PortPolicyDropIfSelected {
+			return nil, E.New("invalid eBPF port policy action")
 		}
 		for port := uint32(portRange.Start); port <= uint32(portRange.End); port++ {
-			if enableTCP {
-				entries = append(entries, tcPortKey{Protocol: ProtocolTCP, Port: uint16(port)})
-			}
-			if enableUDP {
-				entries = append(entries, tcPortKey{Protocol: ProtocolUDP, Port: uint16(port)})
-			}
-			if len(entries) > tcPortPolicyCapacity {
-				return nil, E.New("eBPF port bypass policy exceeds map capacity")
+			for _, protocol := range protocols {
+				key := tcPortKey{Protocol: protocol, Port: uint16(port)}
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+				if portRange.Action == PortPolicyDropIfSelected && !allowDrop {
+					continue
+				}
+				value := uint8(1)
+				if portRange.Action == PortPolicyDropIfSelected {
+					value = 3
+				}
+				entries = append(entries, tcPortPolicyEntry{key: key, value: value})
+				if len(seen) > tcPortPolicyCapacity {
+					return nil, E.New("eBPF port policy exceeds map capacity")
+				}
 			}
 		}
 	}
 	return entries, nil
+}
+
+func enabledPortProtocols(enableTCP, enableUDP bool) []uint8 {
+	var protocols []uint8
+	if enableTCP {
+		protocols = append(protocols, ProtocolTCP)
+	}
+	if enableUDP {
+		protocols = append(protocols, ProtocolUDP)
+	}
+	return protocols
+}
+
+func excludeDNSPortRange(ranges []PortRange) []PortRange {
+	filtered := make([]PortRange, 0, len(ranges)+1)
+	for _, portRange := range ranges {
+		switch {
+		case portRange.Start < 53 && portRange.End > 53:
+			filtered = append(filtered,
+				PortRange{Start: portRange.Start, End: 52, Action: portRange.Action},
+				PortRange{Start: 54, End: portRange.End, Action: portRange.Action},
+			)
+		case portRange.Start < 53 && portRange.End == 53:
+			filtered = append(filtered, PortRange{Start: portRange.Start, End: 52, Action: portRange.Action})
+		case portRange.Start == 53 && portRange.End > 53:
+			filtered = append(filtered, PortRange{Start: 54, End: portRange.End, Action: portRange.Action})
+		case portRange.Start == 53:
+			continue
+		default:
+			filtered = append(filtered, portRange)
+		}
+	}
+	return filtered
+}
+
+func ValidatePortPolicy(ranges []PortRange, enableTCP, enableUDP bool) error {
+	_, err := compilePortPolicy(ranges, enableTCP, enableUDP, true)
+	return err
 }

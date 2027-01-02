@@ -126,6 +126,10 @@ func (n *TCNamespace) Close() error {
 	if !n.open {
 		return nil
 	}
+	err := n.handle.Close()
+	// On Linux, close releases the descriptor even when it reports a late
+	// error. Retrying the stale number could close an unrelated reused fd.
 	n.open = false
-	return n.handle.Close()
+	n.handle = -1
+	return err
 }

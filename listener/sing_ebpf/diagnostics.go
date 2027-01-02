@@ -19,14 +19,15 @@ var ebpfDiagnostics = struct {
 }{inbounds: make(map[*Inbound]uint64)}
 
 type InboundDiagnostics struct {
-	ID              uint64                   `json:"id"`
-	Mode            string                   `json:"mode"`
-	LocalDataPlane  string                   `json:"local_data_plane"`
-	SharedDataPlane string                   `json:"shared_data_plane"`
-	SelfBypass      string                   `json:"self_bypass"`
-	Maintenance     []ECommon.MapMaintenance `json:"maintenance"`
-	Resources       *ECommon.RuntimeState    `json:"resources,omitempty"`
-	ResourceError   string                   `json:"resource_error,omitempty"`
+	ID              uint64                       `json:"id"`
+	Mode            string                       `json:"mode"`
+	LocalDataPlane  string                       `json:"local_data_plane"`
+	SharedDataPlane string                       `json:"shared_data_plane"`
+	SelfBypass      string                       `json:"self_bypass"`
+	Maintenance     []ECommon.MapMaintenance     `json:"maintenance"`
+	Policy          PolicyConvergenceDiagnostics `json:"policy"`
+	Resources       *ECommon.RuntimeState        `json:"resources,omitempty"`
+	ResourceError   string                       `json:"resource_error,omitempty"`
 }
 
 func (i *Inbound) registerDiagnostics() {
@@ -59,7 +60,14 @@ func collectDiagnostics(detailed bool) ([]InboundDiagnostics, map[uint64][]EComm
 	result := make([]InboundDiagnostics, 0, len(ebpfDiagnostics.inbounds))
 	resources := make(map[uint64][]ECommon.RuntimeResources)
 	for i, id := range ebpfDiagnostics.inbounds {
-		d := InboundDiagnostics{ID: id, Mode: i.mode, LocalDataPlane: i.localDataPlane, SharedDataPlane: i.sharedDataPlane, SelfBypass: i.selfBypassMode()}
+		d := InboundDiagnostics{
+			ID:              id,
+			Mode:            i.mode,
+			LocalDataPlane:  i.localDataPlane,
+			SharedDataPlane: i.sharedDataPlane,
+			SelfBypass:      i.selfBypassMode(),
+			Policy:          i.bypassPolicyState.snapshot(),
+		}
 		var owners []ECommon.RuntimeResources
 		if detailed {
 			owners = append(owners, i.selfBypass.RuntimeResources(), i.processTracker.RuntimeResources())

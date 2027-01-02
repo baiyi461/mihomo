@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -92,6 +93,10 @@ type Inbound struct {
 	// Duration field.
 	udpTimeout atomic.Int64
 
+	// fakeIPRangeAccess serializes resolver updates with scheduler retries so
+	// an older range snapshot cannot be applied after a newer one.
+	fakeIPRangeAccess sync.Mutex
+
 	// fakeIPRangeNeedsRetry records that a backend refused the current fake-ip
 	// ranges. Only a DNS config change would otherwise ask again, so the
 	// interface-update scheduler picks it up; see fakeip.go.
@@ -124,6 +129,11 @@ type Inbound struct {
 
 	sharedRewrite *sharedRewrite
 
+	ruleSource               staticRuleSource
+	staticBypassCIDR         []netip.Prefix
+	staticBypassPorts        []ECommon.PortRange
+	appliedStaticBypassPorts []ECommon.PortRange
+
 	// providerTunnel is the tunnel's rule-provider registry. Bypass rule sets
 	// are resolved through it by name on every refresh instead of being
 	// captured once at startup, because a config reload builds an entirely new
@@ -135,9 +145,8 @@ type Inbound struct {
 	providerTunnel P.Tunnel
 
 	bypassRuleSetAccess sync.Mutex
-	// bypassRuleSetTags is every rule set bypassed anywhere, the union of the
-	// two scopes below. It is what the rule-provider callback filters on and
-	// what the DNS fake-ip middleware and TUN coexistence are published from.
+	// bypassRuleSetTags is the union of provider tags used by both scopes. It
+	// drives provider callbacks and DNS Fake-IP bypass publication.
 	bypassRuleSetTags []string
 	// localBypassTags and sharedBypassTags are what each scope bypasses; see
 	// effectiveBypassRuleSets. Unless bypassSplit, they name the same rule
@@ -149,12 +158,13 @@ type Inbound struct {
 	// table; see bypassScopesSplit.
 	bypassSplit bool
 	// Read on the publish path and rewritten by an in-place config update.
-	bypassTUNDirect       bool
-	bypassRuleSetMissing  warningLimiter
-	bypassRuleSetCallback io.Closer
-	bypassRuleSetStarted  bool
-	bypassCIDR            []netip.Prefix
-	bypassRuleSetPolicy   ECommon.BypassCIDRPolicy
+	bypassTUNDirect         bool
+	bypassRuleSetMissing    warningLimiter
+	bypassRuleSetCallback   io.Closer
+	bypassRuleSetStarted    bool
+	staticBypassRuleSetTags []string
+	bypassCIDR              []netip.Prefix
+	bypassRuleSetPolicy     ECommon.BypassCIDRPolicy
 	// sharedBypassRuleSetPolicy is the policy the shared data planes hold. It
 	// is bypassRuleSetPolicy itself unless bypassSplit.
 	sharedBypassRuleSetPolicy ECommon.BypassCIDRPolicy
@@ -163,6 +173,7 @@ type Inbound struct {
 	// rule-provider callbacks are the only other driver -- so the
 	// interface-update scheduler picks it back up on its next round.
 	bypassRuleSetNeedsRetry bool
+	bypassPolicyState       policyConvergenceState
 
 	// TUN coexistence and fake-ip tracking, see tun_coexist.go and fakeip.go.
 	fakeIPRangeRemove  func()
@@ -223,6 +234,9 @@ func (i *Inbound) sharedRewriteIPv6Enabled() bool {
 // New creates, prepares, and attaches the eBPF inbound with data-plane
 // selection (cgroup or TC local; socket_assign or packet_rewrite shared).
 func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inbound.Addition) (Listener, error) {
+	if err := retryRetainedInbounds(); err != nil {
+		return nil, E.Cause(err, "retry cleanup of previous eBPF inbounds")
+	}
 	if len(additions) == 0 {
 		additions = []inbound.Addition{inbound.WithInName("DEFAULT-EBPF")}
 	}
@@ -357,6 +371,14 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 	// coexistence registry: closing one -- including this one, if start fails
 	// below -- must not drop what the others published.
 	inbound.bypassPublisher = resolver.NewEBPFBypassPublisher()
+	cleanupOnError := true
+	defer func() {
+		if cleanupOnError {
+			if cleanupErr := inbound.Close(); cleanupErr != nil {
+				log.Warnln("[EBPF] cleanup after failed inbound creation: %s", cleanupErr)
+			}
+		}
+	}()
 	inbound.fakeIPIPv4Prefix, inbound.fakeIPIPv6Prefix = resolver.FakeIPRanges()
 	if err = inbound.normalizeFakeIPPrefixes(); err != nil {
 		return nil, err
@@ -376,6 +398,15 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 	}
 	if err = inbound.resolveProcessPolicy(); err != nil {
 		return nil, err
+	}
+	if source, ok := tunnel.(staticRuleSource); ok {
+		inbound.ruleSource = source
+		if source.RuleModeEnabled() && !inbound.hasSpecialRuleSet() {
+			inbound.staticBypassCIDR, inbound.staticBypassRuleSetTags, inbound.staticBypassPorts = compileStaticBypassPolicy(
+				source.Rules(), localBypassPort, sharedBypassPort,
+				localDNSMode, sharedDNSMode, enableTCP, enableUDP,
+			)
+		}
 	}
 	rp, ok := tunnel.(P.Tunnel)
 	if !ok {
@@ -400,12 +431,13 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 	if err := inbound.compilePolicy(); err != nil {
 		return nil, err
 	}
+	inbound.appliedStaticBypassPorts = slices.Clone(inbound.staticBypassPorts)
 	if err := inbound.start(); err != nil {
-		_ = inbound.Close()
 		return nil, err
 	}
 	inbound.registerDiagnostics()
 	inbound.startUDPJanitor()
+	cleanupOnError = false
 	return inbound, nil
 }
 
@@ -445,8 +477,10 @@ func (i *Inbound) compilePolicyLocked() error {
 		ExcludeSourceCIDR:   i.sharedOptions.ExcludeSourceCIDR,
 		IncludeSourceMAC:    i.sharedIncludeMAC,
 		ExcludeSourceMAC:    i.sharedExcludeMAC,
-		LocalBypassPort:     i.localBypassPort,
-		SharedBypassPort:    i.sharedBypassPort,
+		LocalBypassPort:     effectiveBypassPortRanges(i.localBypassPort, i.staticBypassPorts, i.localDNSMode),
+		SharedBypassPort:    effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode),
+		LocalAllowPortDrop:  i.localTCEnabled(),
+		SharedAllowPortDrop: i.sharedEnabled,
 	})
 	if err != nil {
 		return E.Cause(err, "compile eBPF policy")
@@ -883,7 +917,6 @@ func (i *Inbound) isCgroupRedirectAddress(address netip.Addr) bool {
 func (i *Inbound) Close() error {
 	i.closeAccess.Lock()
 	defer i.closeAccess.Unlock()
-	var monitorErr error
 	i.closeOnce.Do(func() {
 		i.unregisterDiagnostics()
 		i.stopUDPJanitor()
@@ -898,10 +931,10 @@ func (i *Inbound) Close() error {
 			i.protectRegistered = false
 		}
 		i.stopFakeIPTracking()
-		monitorErr = i.stopTCInterfaceMonitor()
 		i.stopBypassRuleSets()
 		i.bypassPublisher.Close()
 	})
+	monitorErr := i.stopTCInterfaceMonitor()
 	var sharedRewriteErr error
 	if i.sharedRewrite != nil {
 		sharedRewriteErr = i.sharedRewrite.Close()
@@ -928,13 +961,21 @@ func (i *Inbound) Close() error {
 	if !dataPlane.IsClosed() {
 		i.setTCDataPlane(dataPlane)
 	} else if i.tcNamespace != nil {
-		dataPlaneErr = E.Errors(dataPlaneErr, i.tcNamespace.Close())
-		i.tcNamespace = nil
+		namespaceErr := i.tcNamespace.Close()
+		dataPlaneErr = E.Errors(dataPlaneErr, namespaceErr)
+		if namespaceErr == nil {
+			i.tcNamespace = nil
+		}
 	}
-	routeErr := i.removeLocalRoutes()
+	var routeErr error
+	if i.hasDataPlaneOwners() {
+		routeErr = E.New("keep local redirect routes while eBPF data-plane resources remain")
+	} else {
+		routeErr = i.removeLocalRoutes()
+	}
 	var processTrackerErr, selfBypassErr error
 	// Backends can still use process metadata/self-bypass until detach succeeds.
-	if i.cgroupBackendInstance() == nil && i.tcBackend() == nil && i.sharedRewrite == nil {
+	if !i.hasDataPlaneOwners() {
 		if i.processTracker != nil {
 			processTrackerErr = i.processTracker.Close()
 			if i.processTracker.IsClosed() {
@@ -948,7 +989,13 @@ func (i *Inbound) Close() error {
 			}
 		}
 	}
-	return E.Errors(monitorErr, sharedRewriteErr, disableErr, listenerErr, udpReplySocketErr, dataPlaneErr, cgroupErr, routeErr, processTrackerErr, selfBypassErr)
+	closeErr := E.Errors(monitorErr, sharedRewriteErr, disableErr, listenerErr, udpReplySocketErr, dataPlaneErr, cgroupErr, routeErr, processTrackerErr, selfBypassErr)
+	if i.retainsResources() {
+		retainInbound(i)
+		return E.Errors(closeErr, E.New("eBPF inbound resources retained for cleanup retry"))
+	}
+	releaseInbound(i)
+	return closeErr
 }
 
 func (i *Inbound) Address() string {

@@ -19,6 +19,23 @@ type toIpCidr interface {
 	ToIpCidr() *netipx.IPSet
 }
 
+// The kernel compiler normalizes these prefixes to IPv4, unlike a route
+// rule whose prefix only matches IPv4-mapped IPv6 addresses.
+func widensMappedBypassPrefix(prefix netip.Prefix) bool {
+	return prefix.IsValid() && prefix.Addr().Is4In6() && prefix.Bits() >= 96
+}
+
+func keepExactBypassPrefixes(prefixes []netip.Prefix) []netip.Prefix {
+	result := make([]netip.Prefix, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		if widensMappedBypassPrefix(prefix) {
+			continue
+		}
+		result = append(result, prefix)
+	}
+	return result
+}
+
 func (i *Inbound) startBypassRuleSets() error {
 	i.bypassRuleSetAccess.Lock()
 	defer i.bypassRuleSetAccess.Unlock()
@@ -55,6 +72,10 @@ func (i *Inbound) stopBypassRuleSetsLocked() {
 	i.bypassRuleSetStarted = false
 }
 
+func (i *Inbound) ruleSetRefreshTags() []string {
+	return mergeRuleSetTags(i.bypassRuleSetTags, i.staticBypassRuleSetTags)
+}
+
 func (i *Inbound) updateBypassRuleSet(ruleProvider P.RuleProvider) {
 	i.bypassRuleSetAccess.Lock()
 	defer i.bypassRuleSetAccess.Unlock()
@@ -71,7 +92,7 @@ func (i *Inbound) updateBypassRuleSet(ruleProvider P.RuleProvider) {
 	// each callback queues here. sing_tun's equivalent filters by name the same
 	// way. A nil provider is not something Emit produces, but refreshing is the
 	// safe answer if it ever did.
-	if ruleProvider != nil && !slices.Contains(i.bypassRuleSetTags, ruleProvider.Name()) {
+	if ruleProvider != nil && !slices.Contains(i.ruleSetRefreshTags(), ruleProvider.Name()) {
 		return
 	}
 	if err := i.refreshBypassCIDRsLocked(); err != nil {
@@ -148,32 +169,31 @@ func (i *Inbound) sharedRewriteBackend() *ECommon.SharedNetworkBackend {
 	return i.sharedRewrite.sharedBackendInstance()
 }
 
-// bypassRuleSetPrefixesLocked resolves the configured tags against the
-// tunnel's registry as it stands right now, and collects the CIDRs they carry.
-//
-// A tag that no longer resolves is dropped rather than failing the refresh: a
-// user can remove a rule-provider without touching this listener's own config,
-// and the honest kernel policy for a rule set that is gone is one without it.
-// Failing instead would pin the kernel to the policy it already had and hand
-// the retry scheduler a failure that retrying can never clear.
-func (i *Inbound) bypassRuleSetPrefixesLocked() []netip.Prefix {
-	return collectBypassPrefixes(i.resolveBypassRuleSetsLocked(), i.bypassRuleSetTags)
+// bypassRuleSetPrefixesLocked combines the current provider CIDRs with the
+// compiled ordered static route prefix. Missing provider tags are omitted: a
+// provider removed from the running config must stop contributing kernel policy.
+func (i *Inbound) bypassRuleSetPrefixesLocked() (prefixes, dnsPrefixes []netip.Prefix) {
+	resolved := i.resolveBypassRuleSetsLocked()
+	dnsPrefixes = collectBypassPrefixes(resolved, mergeRuleSetTags(i.bypassRuleSetTags, i.staticBypassRuleSetTags))
+	dnsPrefixes = append(dnsPrefixes, i.staticBypassCIDR...)
+	prefixes = append(collectBypassPrefixes(resolved, i.ruleSetRefreshTags()), i.staticBypassCIDR...)
+	return keepExactBypassPrefixes(prefixes), keepExactBypassPrefixes(dnsPrefixes)
 }
 
-// resolveBypassRuleSetsLocked resolves every tag in bypassRuleSetTags once,
-// mapping each to the CIDRs it carries, and warns about the ones that no longer
-// resolve. See bypassRuleSetPrefixesLocked for why those are dropped.
+// resolveBypassRuleSetsLocked resolves each configured tag once and warns when
+// a provider has disappeared from the active registry.
 func (i *Inbound) resolveBypassRuleSetsLocked() map[string][]netip.Prefix {
-	if len(i.bypassRuleSetTags) == 0 {
+	tags := i.ruleSetRefreshTags()
+	if len(tags) == 0 {
 		return nil
 	}
 	var providers map[string]P.RuleProvider
 	if i.providerTunnel != nil {
 		providers = i.providerTunnel.RuleProviders()
 	}
-	resolved := make(map[string][]netip.Prefix, len(i.bypassRuleSetTags))
+	resolved := make(map[string][]netip.Prefix, len(tags))
 	var missing []string
-	for _, ruleSetTag := range i.bypassRuleSetTags {
+	for _, ruleSetTag := range tags {
 		ruleSet, loaded := providers[ruleSetTag]
 		if !loaded {
 			missing = append(missing, ruleSetTag)
@@ -192,7 +212,7 @@ func (i *Inbound) resolveBypassRuleSetsLocked() map[string][]netip.Prefix {
 	}
 	if len(missing) > 0 {
 		i.bypassRuleSetMissing.warn(i.logWarn,
-			"[EBPF] bypass_rule_set is not a registered rule-set and is no longer bypassed:",
+			"[EBPF] bypass policy references missing rule-sets; their CIDRs are not installed:",
 			joinStringList(missing))
 	}
 	return resolved
@@ -206,11 +226,55 @@ func collectBypassPrefixes(resolved map[string][]netip.Prefix, tags []string) []
 	return prefixes
 }
 
+func (i *Inbound) appendBypassPortPolicySteps(steps []reversibleStep) []reversibleStep {
+	localNext := effectiveBypassPortRanges(i.localBypassPort, i.staticBypassPorts, i.localDNSMode)
+	localPrevious := effectiveBypassPortRanges(i.localBypassPort, i.appliedStaticBypassPorts, i.localDNSMode)
+	sharedNext := effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode)
+	sharedPrevious := effectiveBypassPortRanges(i.sharedBypassPort, i.appliedStaticBypassPorts, i.sharedDNSMode)
+
+	if backend := i.tcBackend(); backend != nil {
+		if i.localTCEnabled() {
+			steps = append(steps, reversibleStep{
+				name:   "TC local bypass port policy",
+				apply:  func() error { _, applyErr := backend.UpdateCompiledLocalBypassPortPolicy(localNext); return applyErr },
+				revert: func() error { _, undoErr := backend.UpdateCompiledLocalBypassPortPolicy(localPrevious); return undoErr },
+			})
+		}
+		if i.sharedSocketAssignEnabled() {
+			steps = append(steps, reversibleStep{
+				name:  "TC shared bypass port policy",
+				apply: func() error { _, applyErr := backend.UpdateCompiledSharedBypassPortPolicy(sharedNext); return applyErr },
+				revert: func() error {
+					_, undoErr := backend.UpdateCompiledSharedBypassPortPolicy(sharedPrevious)
+					return undoErr
+				},
+			})
+		}
+	}
+	if i.localCgroupEnabled() {
+		if backend := i.cgroupBackendInstance(); backend != nil {
+			steps = append(steps, reversibleStep{
+				name:   "cgroup bypass port policy",
+				apply:  func() error { _, applyErr := backend.UpdateCompiledBypassPortPolicy(localNext); return applyErr },
+				revert: func() error { _, undoErr := backend.UpdateCompiledBypassPortPolicy(localPrevious); return undoErr },
+			})
+		}
+	}
+	if backend := i.sharedRewriteBackend(); backend != nil {
+		steps = append(steps, reversibleStep{
+			name:   "shared packet-rewrite bypass port policy",
+			apply:  func() error { _, applyErr := backend.UpdateCompiledBypassPortPolicy(sharedNext); return applyErr },
+			revert: func() error { _, undoErr := backend.UpdateCompiledBypassPortPolicy(sharedPrevious); return undoErr },
+		})
+	}
+	return steps
+}
+
 func (i *Inbound) refreshBypassCIDRsLocked() error {
 	if i.bypassSplit {
 		return i.refreshSplitBypassCIDRsLocked()
 	}
-	prefixes := i.bypassRuleSetPrefixesLocked()
+	prefixes, dnsPrefixes := i.bypassRuleSetPrefixesLocked()
 	if conflicts := i.fakeIPBypassConflictCount(prefixes); conflicts > 0 {
 		log.Warnln("[EBPF] FakeIP force interception overrides bypass_rule_set CIDRs: overlaps=%d", conflicts)
 	}
@@ -218,6 +282,7 @@ func (i *Inbound) refreshBypassCIDRsLocked() error {
 	if err != nil {
 		return err
 	}
+	i.expectBypassPolicy(policy, policy)
 	// One policy has to reach every data plane or none of them. Applying in
 	// sequence and returning on the first error leaves the planes disagreeing
 	// about what to bypass -- TC proxying a CIDR cgroup lets past, or the
@@ -265,10 +330,13 @@ func (i *Inbound) refreshBypassCIDRsLocked() error {
 	// revert closures captured previousPolicy above -- and every reader holds
 	// the lock this function is called with, so there is nothing to restore on
 	// failure if nothing was published in the first place.
-	if err = applyReversibleSteps(steps); err != nil {
+	steps = i.appendBypassPortPolicySteps(steps)
+	if err, rollbackFailed := applyReversibleStepsTracked(steps); err != nil {
+		i.bypassRuleSetNeedsRetry = true
+		i.bypassPolicyState.fail(rollbackFailed || i.bypassRuleSetBackendRequiresRebuildLocked())
 		return err
 	}
-	i.commitBypassPolicyLocked(policy, policy, policy)
+	i.commitBypassPolicyLocked(policy, policy, policy, dnsPrefixes)
 	return nil
 }
 
@@ -277,8 +345,16 @@ func (i *Inbound) refreshBypassCIDRsLocked() error {
 // the shared ones the shared policy, still as one transaction.
 func (i *Inbound) refreshSplitBypassCIDRsLocked() error {
 	resolved := i.resolveBypassRuleSetsLocked()
-	localPrefixes := collectBypassPrefixes(resolved, i.localBypassTags)
-	sharedPrefixes := collectBypassPrefixes(resolved, i.sharedBypassTags)
+	staticRuleSetPrefixes := collectBypassPrefixes(resolved, i.staticBypassRuleSetTags)
+	dnsPrefixes := append(collectBypassPrefixes(resolved, i.bypassRuleSetTags), staticRuleSetPrefixes...)
+	dnsPrefixes = append(dnsPrefixes, i.staticBypassCIDR...)
+	localPrefixes := append(collectBypassPrefixes(resolved, i.localBypassTags), staticRuleSetPrefixes...)
+	localPrefixes = append(localPrefixes, i.staticBypassCIDR...)
+	sharedPrefixes := append(collectBypassPrefixes(resolved, i.sharedBypassTags), staticRuleSetPrefixes...)
+	sharedPrefixes = append(sharedPrefixes, i.staticBypassCIDR...)
+	dnsPrefixes = keepExactBypassPrefixes(dnsPrefixes)
+	localPrefixes = keepExactBypassPrefixes(localPrefixes)
+	sharedPrefixes = keepExactBypassPrefixes(sharedPrefixes)
 	allPrefixes := append(slices.Clip(localPrefixes), sharedPrefixes...)
 	localPolicy, err := ECommon.CompileBypassCIDRPolicy(localPrefixes)
 	if err != nil {
@@ -292,6 +368,7 @@ func (i *Inbound) refreshSplitBypassCIDRsLocked() error {
 	if err != nil {
 		return err
 	}
+	i.expectBypassPolicy(localPolicy, sharedPolicy)
 	// Counted on the union, so a rule set both roles list is not counted twice.
 	if conflicts := i.fakeIPBypassConflictCount(unionPolicy.Prefixes()); conflicts > 0 {
 		log.Warnln("[EBPF] FakeIP force interception overrides bypass_rule_set CIDRs: overlaps=%d", conflicts)
@@ -336,30 +413,59 @@ func (i *Inbound) refreshSplitBypassCIDRsLocked() error {
 			revert: func() error { _, undoErr := shared.UpdateCompiledBypassCIDR(previousShared); return undoErr },
 		})
 	}
-	if err = applyReversibleSteps(steps); err != nil {
+	steps = i.appendBypassPortPolicySteps(steps)
+	if err, rollbackFailed := applyReversibleStepsTracked(steps); err != nil {
+		i.bypassRuleSetNeedsRetry = true
+		i.bypassPolicyState.fail(rollbackFailed || i.bypassRuleSetBackendRequiresRebuildLocked())
 		return err
 	}
-	i.commitBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy)
+	i.commitBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy, dnsPrefixes)
 	return nil
+}
+
+func (i *Inbound) expectBypassPolicy(local, shared ECommon.BypassCIDRPolicy) {
+	i.bypassPolicyState.expect(
+		policyScopeSnapshot{prefixes: local.Prefixes(), ports: effectiveBypassPortRanges(i.localBypassPort, i.staticBypassPorts, i.localDNSMode)},
+		policyScopeSnapshot{prefixes: shared.Prefixes(), ports: effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode)},
+	)
+}
+
+func (i *Inbound) bypassPolicyBackendNames() (local, shared []string) {
+	if i.tcBackend() != nil {
+		if i.localTCEnabled() {
+			local = append(local, "tc")
+		}
+		if i.sharedSocketAssignEnabled() {
+			shared = append(shared, "tc")
+		}
+	}
+	if i.cgroupBackendInstance() != nil {
+		local = append(local, "cgroup")
+	}
+	if i.sharedRewriteBackend() != nil {
+		shared = append(shared, "shared_packet_rewrite")
+	}
+	return
 }
 
 // commitBypassPolicyLocked records the policies the data planes now hold and
 // republishes what is derived from every scope at once: the DNS fake-ip set and
 // the TUN coexistence policy, both built from the union.
-func (i *Inbound) commitBypassPolicyLocked(local, shared, union ECommon.BypassCIDRPolicy) {
+func (i *Inbound) commitBypassPolicyLocked(local, shared, union ECommon.BypassCIDRPolicy, dnsPrefixes []netip.Prefix) {
+	i.appliedStaticBypassPorts = slices.Clone(i.staticBypassPorts)
 	i.bypassRuleSetPolicy = local
 	i.sharedBypassRuleSetPolicy = shared
+	localBackends, sharedBackends := i.bypassPolicyBackendNames()
+	i.bypassPolicyState.commit(localBackends, sharedBackends)
+	i.bypassRuleSetNeedsRetry = false
 	i.bypassCIDR = i.excludeForcedPrefixes(union.Prefixes())
-	// Recompute the set the DNS fake-ip middleware consults, so domains whose
-	// real addresses fall inside it keep their real IP and the kernel eBPF
-	// bypass can engage. Only bypass_rule_set feeds it; publishing the private
-	// ranges here would make every A/AAAA query resolve for real before
-	// fake-ip could answer it. The registry unions it with the other inbounds'
-	// sets and drops this inbound's share when it closes.
+	// Publish the explicit real-address bypass subset without automatic
+	// private ranges. The registry unions it across active inbounds; DNS
+	// does not pre-resolve Fake-IP queries against this set.
 	i.dnsBypassSet = nil
-	if len(i.bypassRuleSetTags) > 0 {
+	if len(dnsPrefixes) > 0 {
 		var builder netipx.IPSetBuilder
-		for _, prefix := range i.bypassCIDR {
+		for _, prefix := range i.excludeForcedPrefixes(dnsPrefixes) {
 			builder.AddPrefix(prefix)
 		}
 		if bypassSet, buildErr := builder.IPSet(); buildErr == nil {

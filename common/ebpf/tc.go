@@ -82,9 +82,17 @@ type TCConfig struct {
 	FakeIPICMPReply bool
 }
 
+type PortPolicyAction uint8
+
+const (
+	PortPolicyBypass PortPolicyAction = iota
+	PortPolicyDropIfSelected
+)
+
 type PortRange struct {
-	Start uint16
-	End   uint16
+	Start  uint16
+	End    uint16
+	Action PortPolicyAction
 }
 
 type tcPortKey struct {
@@ -159,6 +167,8 @@ type TCBackend struct {
 	selfMapExternal            bool
 	bypassIPv4                 []netip.Prefix
 	bypassIPv6                 []netip.Prefix
+	localBypassPortEntries     []tcPortPolicyEntry
+	sharedBypassPortEntries    []tcPortPolicyEntry
 	// sharedBypassIPv4/6 are what the shared path's own table holds; see
 	// UpdateCompiledSharedBypassCIDR.
 	sharedBypassIPv4 []netip.Prefix
@@ -302,15 +312,17 @@ func prepareTC(config TCConfig, forceLegacyTCP bool) (*TCBackend, error) {
 		controlValue.Flags |= 1 << 19
 	}
 	backend := &TCBackend{
-		isolation:          config.Isolated,
-		assignmentCapacity: config.AssignmentCapacity,
-		returnReclaimWake:  make(chan struct{}, 1),
-		runtime:            &tcRuntime{maps: maps, programs: loadedPrograms},
-		tcpListenerMap:     config.EnableTCP && !legacyTCP,
-		control:            controlValue,
-		controlMapFD:       maps["tc_control"].FD(),
-		assignmentMapFD:    maps["tc_assignment"].FD(),
-		selfMapExternal:    config.EnableLocal && config.SelfBypassMap != nil,
+		isolation:               config.Isolated,
+		assignmentCapacity:      config.AssignmentCapacity,
+		returnReclaimWake:       make(chan struct{}, 1),
+		runtime:                 &tcRuntime{maps: maps, programs: loadedPrograms},
+		tcpListenerMap:          config.EnableTCP && !legacyTCP,
+		control:                 controlValue,
+		controlMapFD:            maps["tc_control"].FD(),
+		assignmentMapFD:         maps["tc_assignment"].FD(),
+		selfMapExternal:         config.EnableLocal && config.SelfBypassMap != nil,
+		localBypassPortEntries:  append([]tcPortPolicyEntry(nil), policy.localBypassPortEntries...),
+		sharedBypassPortEntries: append([]tcPortPolicyEntry(nil), policy.sharedBypassPortEntries...),
 	}
 	// From here, backend owns maps and loadedPrograms: giving up on either of the
 	// steps below has to close it rather than just returning the step's error, or
@@ -708,6 +720,70 @@ func (b *TCBackend) UpdateCompiledBypassCIDR(policy BypassCIDRPolicy) (bool, err
 // empty, for the life of the backend.
 func (b *TCBackend) UpdateCompiledSharedBypassCIDR(policy BypassCIDRPolicy) (bool, error) {
 	return b.updateBypassTable(tcSharedBypassTable, &b.sharedBypassIPv4, &b.sharedBypassIPv6, policy)
+}
+
+func (b *TCBackend) UpdateCompiledLocalBypassPortPolicy(ranges []PortRange) (bool, error) {
+	if b == nil {
+		return false, errBackendClosed
+	}
+	return b.updatePortPolicy("tc_local_bypass_port", "local bypass port", tcFlagLocalBypassPort, b.control.LocalDNSMode, &b.localBypassPortEntries, ranges)
+}
+
+func (b *TCBackend) UpdateCompiledSharedBypassPortPolicy(ranges []PortRange) (bool, error) {
+	if b == nil {
+		return false, errBackendClosed
+	}
+	return b.updatePortPolicy("tc_shared_bypass_port", "shared bypass port", tcFlagSharedBypassPort, b.control.SharedDNSMode, &b.sharedBypassPortEntries, ranges)
+}
+
+func (b *TCBackend) updatePortPolicy(mapName, policyName string, flag uint32, dnsMode DNSMode, current *[]tcPortPolicyEntry, ranges []PortRange) (bool, error) {
+	if b == nil {
+		return false, errBackendClosed
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	if err := b.requireUsableLocked(); err != nil {
+		return false, err
+	}
+	if dnsMode != DNSModeOff {
+		ranges = excludeDNSPortRange(ranges)
+	}
+	entries, err := compilePortPolicy(ranges, b.control.Flags&tcFlagTCP != 0, b.control.Flags&tcFlagUDP != 0, true)
+	if err != nil {
+		return false, err
+	}
+	previous := *current
+	mapInstance := b.runtime.maps[mapName]
+	changed, err := replacePortPolicyMap(mapInstance, previous, entries)
+	if err != nil {
+		if policyRollbackFailed(err) {
+			return false, b.invalidateLocked(policyName+" policy", err)
+		}
+		return false, err
+	}
+	if !changed {
+		return false, nil
+	}
+	previousFlags := b.control.Flags
+	if len(entries) > 0 {
+		b.control.Flags |= flag
+	} else {
+		b.control.Flags &^= flag
+	}
+	if b.control.Flags != previousFlags {
+		if err = b.updateControlLocked(); err != nil {
+			b.control.Flags = previousFlags
+			_, mapRollbackErr := replacePortPolicyMap(mapInstance, entries, previous)
+			controlRollbackErr := b.updateControlLocked()
+			rollbackErr := errors.Join(mapRollbackErr, controlRollbackErr)
+			if rollbackErr != nil {
+				return false, b.invalidateLocked(policyName+" control", policyUpdateError(err, rollbackErr))
+			}
+			return false, E.Cause(err, "update TC ", policyName, " control")
+		}
+	}
+	*current = append([]tcPortPolicyEntry(nil), entries...)
+	return true, nil
 }
 
 func (b *TCBackend) updateBypassTable(table tcBypassTable, currentIPv4, currentIPv6 *[]netip.Prefix, policy BypassCIDRPolicy) (bool, error) {

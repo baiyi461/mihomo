@@ -3,6 +3,7 @@
 package ebpf
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 
@@ -75,6 +76,50 @@ func (b *CgroupBackend) UpdateCompiledBypassCIDR(policy BypassCIDRPolicy) (bool,
 		}
 	}
 	return changed, nil
+}
+
+func (b *CgroupBackend) UpdateCompiledBypassPortPolicy(ranges []PortRange) (bool, error) {
+	if b == nil {
+		return false, errBackendClosed
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	if err := b.health.requireUsable(b.runtime != nil); err != nil {
+		return false, err
+	}
+	if b.dnsMode != DNSModeOff {
+		ranges = excludeDNSPortRange(ranges)
+	}
+	entries, err := compilePortPolicy(ranges, b.runtime.enable_tcp, b.runtime.enable_udp, false)
+	if err != nil {
+		return false, err
+	}
+	previous := b.bypassPortEntries
+	changed, err := replacePortPolicyMap(b.runtime.maps["cgroup_bypass_port"], previous, entries)
+	if err != nil {
+		if policyRollbackFailed(err) {
+			return false, E.Errors(err, b.health.invalidate("cgroup", "bypass port policy"))
+		}
+		return false, err
+	}
+	if !changed {
+		return false, nil
+	}
+	previousEnabled := b.runtime.bypass_port_policy
+	b.runtime.bypass_port_policy = len(entries) > 0
+	if previousEnabled != b.runtime.bypass_port_policy && b.listenerPort != 0 {
+		if err = b.updateCgroupControl(b.listenerPort); err != nil {
+			b.runtime.bypass_port_policy = previousEnabled
+			_, rollbackErr := replacePortPolicyMap(b.runtime.maps["cgroup_bypass_port"], entries, previous)
+			rollbackErr = errors.Join(rollbackErr, b.updateCgroupControl(b.listenerPort))
+			if rollbackErr != nil {
+				return false, E.Errors(policyUpdateError(err, rollbackErr), b.health.invalidate("cgroup", "bypass port control"))
+			}
+			return false, E.Cause(err, "update cgroup bypass port control")
+		}
+	}
+	b.bypassPortEntries = append([]tcPortPolicyEntry(nil), entries...)
+	return true, nil
 }
 
 func (b *CgroupBackend) BypassCIDRCount() (int, int) {

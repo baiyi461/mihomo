@@ -120,23 +120,19 @@ func (i *Inbound) stopTCInterfaceMonitor() error {
 	defaultInterfaceCallback := state.defaultInterfaceCallback
 	cancel := state.cancel
 	done := state.done
-	_ = state.backgroundNetwork.Close()
-	state.backgroundNetwork = nil
-	state.network = nil
-	state.networkOwned = false
+	if state.backgroundNetwork != nil {
+		_ = state.backgroundNetwork.Close()
+		state.backgroundNetwork = nil
+	}
 	state.networkCallback = nil
-	state.defaultInterface = nil
-	state.defaultInterfaceOwned = false
 	state.defaultInterfaceCallback = nil
 	state.defaultInterfaceName = ""
 	state.cancel = nil
 	state.updates = nil
 	state.done = nil
 	state.access.Unlock()
-	if networkMonitor == nil {
-		return nil
-	}
-	if networkCallback != nil {
+
+	if networkMonitor != nil && networkCallback != nil {
 		networkMonitor.UnregisterCallback(networkCallback)
 	}
 	if defaultInterfaceMonitor != nil && defaultInterfaceCallback != nil {
@@ -148,14 +144,25 @@ func (i *Inbound) stopTCInterfaceMonitor() error {
 	if done != nil {
 		<-done
 	}
-	var closeErr error
-	if defaultInterfaceOwned {
-		closeErr = defaultInterfaceMonitor.Close()
+
+	var defaultErr, networkErr error
+	if defaultInterfaceOwned && defaultInterfaceMonitor != nil {
+		defaultErr = defaultInterfaceMonitor.Close()
 	}
-	if networkOwned {
-		closeErr = E.Errors(closeErr, networkMonitor.Close())
+	if networkOwned && networkMonitor != nil {
+		networkErr = networkMonitor.Close()
 	}
-	return closeErr
+	state.access.Lock()
+	if !defaultInterfaceOwned || defaultErr == nil {
+		state.defaultInterface = nil
+		state.defaultInterfaceOwned = false
+	}
+	if !networkOwned || networkErr == nil {
+		state.network = nil
+		state.networkOwned = false
+	}
+	state.access.Unlock()
+	return E.Errors(defaultErr, networkErr)
 }
 
 func (i *Inbound) defaultInterfaceUpdated(defaultInterface *control.Interface, _ int) {

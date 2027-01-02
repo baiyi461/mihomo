@@ -143,6 +143,8 @@ func (i *Inbound) stopFakeIPTracking() {
 }
 
 func (i *Inbound) updateFakeIPRanges(ipv4 netip.Prefix, ipv6 netip.Prefix) {
+	i.fakeIPRangeAccess.Lock()
+	defer i.fakeIPRangeAccess.Unlock()
 	ipv4, ipv6, err := normalizeFakeIPPrefixPair(ipv4, ipv6)
 	if err != nil {
 		log.Warnln("[EBPF] fake-ip range update ignored, the inbound keeps its current ranges: %s", err.Error())
@@ -159,21 +161,36 @@ func (i *Inbound) updateFakeIPRanges(ipv4 netip.Prefix, ipv6 netip.Prefix) {
 			}
 		}
 	}
+	i.bypassRuleSetAccess.Lock()
 	i.policyAccess.Lock()
 	if ipv4 == i.fakeIPIPv4Prefix && ipv6 == i.fakeIPIPv6Prefix {
 		i.policyAccess.Unlock()
+		i.bypassRuleSetAccess.Unlock()
 		return
 	}
 	previousIPv4, previousIPv6 := i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix
 	i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix = ipv4, ipv6
+	// Fake-IP interception takes precedence over static port bypass in every data plane.
 	if err = i.compilePolicyLocked(); err != nil {
 		i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix = previousIPv4, previousIPv6
 		i.policyAccess.Unlock()
+		i.bypassRuleSetAccess.Unlock()
 		log.Warnln("[EBPF] recompile policy for fake-ip ranges ipv4=%s, ipv6=%s: %s",
 			fakeIPRangeText(ipv4), fakeIPRangeText(ipv6), err.Error())
 		return
 	}
 	i.policyAccess.Unlock()
+	var policyErr error
+	if i.bypassRuleSetStarted {
+		policyErr = i.refreshBypassCIDRsLocked()
+	}
+	i.bypassRuleSetAccess.Unlock()
+	if policyErr != nil {
+		log.Warnln("[EBPF] refresh static policy for fake-ip ranges ipv4=%s, ipv6=%s: %s",
+			fakeIPRangeText(ipv4), fakeIPRangeText(ipv6), policyErr.Error())
+		i.noteFakeIPRangeOutcome(false)
+		return
+	}
 	i.noteFakeIPRangeOutcome(i.applyFakeIPRanges(ipv4, ipv6))
 }
 
@@ -201,12 +218,20 @@ func (i *Inbound) noteFakeIPRangeOutcome(complete bool) {
 // retryFakeIPRangesIfNeeded is the scheduler's hook. Like the bypass_rule_set
 // hook it costs a lock and a boolean while everything is healthy.
 func (i *Inbound) retryFakeIPRangesIfNeeded() tcSharedRewriteOutcome {
+	i.fakeIPRangeAccess.Lock()
+	defer i.fakeIPRangeAccess.Unlock()
+	i.bypassRuleSetAccess.Lock()
+	bypassPolicyPending := i.bypassRuleSetNeedsRetry
 	i.policyAccess.RLock()
 	pending := i.fakeIPRangeNeedsRetry
 	ipv4, ipv6 := i.fakeIPIPv4Prefix, i.fakeIPIPv6Prefix
 	i.policyAccess.RUnlock()
+	i.bypassRuleSetAccess.Unlock()
 	if !pending {
 		return tcSharedRewriteSettled
+	}
+	if bypassPolicyPending {
+		return tcSharedRewriteRecoverable
 	}
 	if i.applyFakeIPRanges(ipv4, ipv6) {
 		i.policyAccess.Lock()

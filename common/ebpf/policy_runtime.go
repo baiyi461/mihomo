@@ -19,17 +19,107 @@ const (
 	maxSharedSourceMACPolicyEntries  = 1024
 )
 
-func populatePortPolicyMap(mapInstance *CiliumEBPF.Map, entries []tcPortKey) error {
+type tcPortPolicyEntry struct {
+	key   tcPortKey
+	value uint8
+}
+
+func populatePortPolicyMap(mapInstance *CiliumEBPF.Map, entries []tcPortPolicyEntry) error {
 	if mapInstance == nil {
 		return errBackendClosed
 	}
-	value := uint8(1)
 	for _, entry := range entries {
-		if err := mapInstance.Update(&entry, &value, CiliumEBPF.UpdateAny); err != nil {
+		if err := mapInstance.Update(&entry.key, &entry.value, CiliumEBPF.UpdateAny); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func replacePortPolicyMap(mapInstance *CiliumEBPF.Map, previous, next []tcPortPolicyEntry) (bool, error) {
+	if slices.Equal(previous, next) {
+		return false, nil
+	}
+	if mapInstance == nil {
+		return false, errBackendClosed
+	}
+	return replacePortPolicyEntries(previous, next, int(mapInstance.MaxEntries()),
+		func(entry tcPortPolicyEntry) error {
+			return mapInstance.Update(&entry.key, &entry.value, CiliumEBPF.UpdateAny)
+		},
+		func(key tcPortKey) error { return mapInstance.Delete(&key) },
+	)
+}
+
+func replacePortPolicyEntries(previous, next []tcPortPolicyEntry, capacity int, put func(tcPortPolicyEntry) error, remove func(tcPortKey) error) (bool, error) {
+	previousByKey := make(map[tcPortKey]tcPortPolicyEntry, len(previous))
+	for _, entry := range previous {
+		previousByKey[entry.key] = entry
+	}
+	nextByKey := make(map[tcPortKey]tcPortPolicyEntry, len(next))
+	var updates []tcPortPolicyEntry
+	newKeys := 0
+	for _, entry := range next {
+		if _, duplicate := nextByKey[entry.key]; duplicate {
+			continue
+		}
+		nextByKey[entry.key] = entry
+		if old, exists := previousByKey[entry.key]; exists {
+			if old.value != entry.value {
+				updates = append(updates, entry)
+			}
+		} else {
+			updates = append(updates, entry)
+			newKeys++
+		}
+	}
+	if len(nextByKey) > capacity {
+		return false, unix.ENOSPC
+	}
+	var removed []tcPortPolicyEntry
+	for _, entry := range previous {
+		if _, retained := nextByKey[entry.key]; !retained {
+			if _, duplicate := nextByKey[entry.key]; !duplicate {
+				removed = append(removed, entry)
+				nextByKey[entry.key] = tcPortPolicyEntry{}
+			}
+		}
+	}
+	toFree := max(0, len(previousByKey)+newKeys-capacity)
+	var appliedUpdates, removedCount int
+	rollback := func(err error) error {
+		var rollbackErr error
+		for _, entry := range updates[:appliedUpdates] {
+			if old, existed := previousByKey[entry.key]; existed {
+				rollbackErr = errors.Join(rollbackErr, put(old))
+			} else {
+				rollbackErr = errors.Join(rollbackErr, remove(entry.key))
+			}
+		}
+		for _, entry := range removed[:removedCount] {
+			rollbackErr = errors.Join(rollbackErr, put(entry))
+		}
+		return policyUpdateError(err, rollbackErr)
+	}
+	for _, entry := range removed[:toFree] {
+		if err := remove(entry.key); err != nil {
+			return false, rollback(err)
+		}
+		removedCount++
+	}
+	for _, entry := range updates {
+		if err := put(entry); err != nil {
+			return false, rollback(err)
+		}
+		appliedUpdates++
+	}
+	for _, entry := range removed[toFree:] {
+		if err := remove(entry.key); err != nil {
+			return false, rollback(err)
+		}
+		removedCount++
+	}
+	return len(updates) != 0 || removedCount != 0, nil
 }
 
 var (
@@ -84,7 +174,7 @@ func populateCompiledPolicyMaps(targets policyMapTargets, policy CompiledPolicy)
 	for _, entry := range []struct {
 		name    string
 		mapInst *CiliumEBPF.Map
-		values  []tcPortKey
+		values  []tcPortPolicyEntry
 	}{
 		{name: "local port", mapInst: targets.LocalPort, values: policy.localBypassPortEntries},
 		{name: "shared port", mapInst: targets.SharedPort, values: policy.sharedBypassPortEntries},

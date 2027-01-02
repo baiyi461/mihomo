@@ -25,7 +25,6 @@ import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/resource"
-	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/component/trie"
 	"github.com/metacubex/mihomo/component/updater"
@@ -96,7 +95,6 @@ func ApplyConfig(cfg *config.Config, force bool) {
 		}
 	}
 
-	closeSmart()
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
@@ -107,6 +105,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	releaseDNSCache := updateDNS(cfg.DNS, cfg.General.IPv6)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
+	if err := tunnel.RefreshRulePolicies(); err != nil {
+		log.Errorln("refresh static rule policies after config reload: %s", err)
+	}
 	updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
@@ -168,22 +169,19 @@ func GetGeneral() *config.General {
 			ASN:     geodata.ASNUrl(),
 			GeoSite: geodata.GeoSiteUrl(),
 		},
-		GeoAutoUpdate:      updater.GeoAutoUpdate(),
-		GeoUpdateInterval:  updater.GeoUpdateInterval(),
-		GeodataMode:        geodata.GeodataMode(),
-		GeodataLoader:      geodata.LoaderName(),
-		GeositeMatcher:     geodata.SiteMatcherName(),
-		TCPConcurrent:      dialer.GetTcpConcurrent(),
-		FindProcessMode:    tunnel.FindProcessMode(),
-		Sniffing:           tunnel.IsSniffing(),
-		GlobalUA:           mihomoHttp.UA(),
-		ETagSupport:        resource.ETag(),
-		KeepAliveInterval:  int(keepalive.KeepAliveInterval() / time.Second),
-		KeepAliveIdle:      int(keepalive.KeepAliveIdle() / time.Second),
-		DisableKeepAlive:   keepalive.DisableKeepAlive(),
-		LgbmAutoUpdate:     updater.LgbmAutoUpdate(),
-		LgbmUpdateInterval: updater.LgbmUpdateInterval(),
-		LgbmUrl:            lightgbm.LgbmUrl(),
+		GeoAutoUpdate:     updater.GeoAutoUpdate(),
+		GeoUpdateInterval: updater.GeoUpdateInterval(),
+		GeodataMode:       geodata.GeodataMode(),
+		GeodataLoader:     geodata.LoaderName(),
+		GeositeMatcher:    geodata.SiteMatcherName(),
+		TCPConcurrent:     dialer.GetTcpConcurrent(),
+		FindProcessMode:   tunnel.FindProcessMode(),
+		Sniffing:          tunnel.IsSniffing(),
+		GlobalUA:          mihomoHttp.UA(),
+		ETagSupport:       resource.ETag(),
+		KeepAliveInterval: int(keepalive.KeepAliveInterval() / time.Second),
+		KeepAliveIdle:     int(keepalive.KeepAliveIdle() / time.Second),
+		DisableKeepAlive:  keepalive.DisableKeepAlive(),
 	}
 
 	return general
@@ -410,9 +408,6 @@ func updateUpdater(cfg *config.Config) {
 	updater.SetGeoAutoUpdate(general.GeoAutoUpdate)
 	updater.SetGeoUpdateInterval(general.GeoUpdateInterval)
 
-	updater.SetLgbmAutoUpdate(general.LgbmAutoUpdate)
-	updater.SetLgbmUpdateInterval(general.LgbmUpdateInterval)
-
 	controller := cfg.Controller
 	updater.DefaultUiUpdater = updater.NewUiUpdater(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
 	updater.DefaultUiUpdater.AutoDownloadUI()
@@ -436,7 +431,12 @@ func temporaryUpdateGeneral(general *config.General) func() {
 }
 
 func updateGeneral(general *config.General, logging bool) {
-	tunnel.SetMode(general.Mode)
+	// Parsing temporarily applies general settings but must not switch live routing.
+	if logging {
+		if err := tunnel.SetMode(general.Mode); err != nil {
+			log.Errorln("apply tunnel mode %s: %s", general.Mode, err)
+		}
+	}
 	tunnel.SetFindProcessMode(general.FindProcessMode)
 	resolver.DisableIPv6 = !general.IPv6
 
@@ -469,8 +469,6 @@ func updateGeneral(general *config.General, logging bool) {
 	geodata.SetGeoSiteUrl(general.GeoXUrl.GeoSite)
 	geodata.SetMmdbUrl(general.GeoXUrl.Mmdb)
 	geodata.SetASNUrl(general.GeoXUrl.ASN)
-	lightgbm.SetLgbmUrl(general.LgbmUrl)
-	lightgbm.InitCollector(general.SmartCollectorSize)
 	mihomoHttp.SetUA(general.GlobalUA)
 	resource.SetETag(general.ETagSupport)
 }
@@ -576,23 +574,10 @@ func updateIPTables(cfg *config.Config) {
 	log.Infoln("[IPTABLES] Setting iptables completed")
 }
 
-func closeSmart() {
-	for _, proxy := range tunnel.Proxies() {
-		if proxy.Type() == C.Smart {
-			adapter := proxy.Adapter()
-			if smart, ok := adapter.(*outboundgroup.Smart); ok {
-				smart.Close()
-			}
-		}
-	}
-}
-
 func Shutdown() {
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
-
-	closeSmart()
 
 	log.Warnln("Mihomo shutting down")
 }

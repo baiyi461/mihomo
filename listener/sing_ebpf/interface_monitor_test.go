@@ -135,6 +135,31 @@ func TestActiveSharedInterfaces(t *testing.T) {
 	}
 }
 
+func TestTCInterfaceMonitorCloseFailureCanRetry(t *testing.T) {
+	want := errors.New("monitor close failed")
+	network := &testNetworkUpdateMonitor{closeErr: want}
+	defaults := &testDefaultInterfaceMonitor{current: &control.Interface{Name: "wlan0", Index: 8}}
+	i := &Inbound{}
+	if err := i.startTCInterfaceMonitors(network, defaults); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.stopTCInterfaceMonitor(); !errors.Is(err, want) {
+		t.Fatalf("first close error = %v, want %v", err, want)
+	}
+	if !i.hasOwnedInterfaceMonitors() {
+		t.Fatal("failed monitor close was not retained for retry")
+	}
+	if err := i.stopTCInterfaceMonitor(); err != nil {
+		t.Fatalf("retry close: %v", err)
+	}
+	if i.hasOwnedInterfaceMonitors() {
+		t.Fatal("monitor remained retained after successful retry")
+	}
+	if network.closes != 2 || defaults.closes != 1 {
+		t.Fatalf("unexpected close attempts: network=%d default=%d", network.closes, defaults.closes)
+	}
+}
+
 func TestTCInterfaceMonitorLifecycle(t *testing.T) {
 	network := &testNetworkUpdateMonitor{}
 	defaults := &testDefaultInterfaceMonitor{current: &control.Interface{Name: "wlan0", Index: 8}}
@@ -225,12 +250,18 @@ func testEthernetLink(name string, index int) netlink.Link {
 type testNetworkUpdateMonitor struct {
 	callbacks list.List[tun.NetworkUpdateCallback]
 	startErr  error
+	closeErr  error
 	closes    int
 }
 
 func (m *testNetworkUpdateMonitor) Start() error { return m.startErr }
 
-func (m *testNetworkUpdateMonitor) Close() error { m.closes++; return nil }
+func (m *testNetworkUpdateMonitor) Close() error {
+	m.closes++
+	err := m.closeErr
+	m.closeErr = nil
+	return err
+}
 
 func (m *testNetworkUpdateMonitor) RegisterCallback(callback tun.NetworkUpdateCallback) *list.Element[tun.NetworkUpdateCallback] {
 	return m.callbacks.PushBack(callback)
@@ -248,12 +279,18 @@ type testDefaultInterfaceMonitor struct {
 	current   *control.Interface
 	callbacks list.List[tun.DefaultInterfaceUpdateCallback]
 	startErr  error
+	closeErr  error
 	closes    int
 }
 
 func (m *testDefaultInterfaceMonitor) Start() error { return m.startErr }
 
-func (m *testDefaultInterfaceMonitor) Close() error { m.closes++; return nil }
+func (m *testDefaultInterfaceMonitor) Close() error {
+	m.closes++
+	err := m.closeErr
+	m.closeErr = nil
+	return err
+}
 
 func (m *testDefaultInterfaceMonitor) DefaultInterface() *control.Interface { return m.current }
 

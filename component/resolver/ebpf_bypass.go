@@ -56,9 +56,9 @@ func NewEBPFBypassPublisher() *EBPFBypassPublisher {
 
 // Publish replaces this inbound's contribution to the union.
 //
-// dnsBypass is the set the DNS fake-ip middleware consults, and is nil unless
-// the inbound uses bypass_rule_set. prefixes is its effective bypass policy,
-// routeExclude the part of it a TUN listener should keep off its routes, and
+// dnsBypass is the real-address rule-set bypass subset. prefixes is the
+// effective bypass policy, routeExclude the part a TUN listener should keep
+// off its routes, and
 // tunDirect whether its bypassed destinations should be connected directly when
 // TUN claims them anyway.
 func (p *EBPFBypassPublisher) Publish(
@@ -181,21 +181,17 @@ func buildOptionalSet(builder *netipx.IPSetBuilder, present bool) *netipx.IPSet 
 	return set
 }
 
-// EBFPBypassIPSet holds the current eBPF inbound bypass CIDR set. It is
-// registered by the eBPF inbound and consulted by the DNS fake-ip middleware
-// so that domains whose real addresses fall in the bypass set are answered
-// with their real IP instead of a fake-ip, letting the kernel eBPF bypass
-// engage (matching sing-box's effective behavior). It is nil when no eBPF
-// inbound with a bypass policy is active.
+// EBFPBypassIPSet holds the published real-address bypass CIDRs. It is nil
+// when no eBPF inbound publishes this subset of its policy. Fake-IP DNS does
+// not resolve a name upstream just to check this set.
 var EBFPBypassIPSet atomic.Pointer[netipx.IPSet]
 
 // EBPFBypassPolicy is the effective destination policy of the running eBPF
 // inbounds: the private ranges when bypass_private_address is on, plus the
 // resolved bypass_rule_set CIDRs.
 //
-// It is wider than EBFPBypassIPSet, which the DNS fake-ip middleware consults
-// and which is only published for bypass_rule_set. This is the whole policy, so
-// other components can tell what the kernel is letting through.
+// Unlike EBFPBypassIPSet, it also includes automatically bypassed private
+// ranges so other components can tell what the kernel is letting through.
 type EBPFBypassPolicy struct {
 	// Prefixes is the union of every bypassed prefix, for reporting.
 	Prefixes []netip.Prefix

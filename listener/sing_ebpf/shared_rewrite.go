@@ -57,7 +57,8 @@ type sharedRewrite struct {
 func newSharedRewrite(inbound *Inbound, options LC.EBPFShared) *sharedRewrite {
 	mapCapacity := effectiveSharedNetworkMapCapacity(
 		inbound.sharedMapCapacity(),
-		len(inbound.sharedBypassTags) > 0 ||
+		len(inbound.sharedBypassTags) > 0 || len(inbound.staticBypassCIDR) > 0 ||
+			len(inbound.staticBypassRuleSetTags) > 0 || len(inbound.staticBypassPorts) > 0 ||
 			len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
 			len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0,
 	)
@@ -95,6 +96,11 @@ func (s *sharedRewrite) Start(interfaceNames []string, hostAddresses []netip.Add
 }
 
 func (s *sharedRewrite) prepareBackend() (*ECommon.SharedNetworkBackend, error) {
+	s.inbound.bypassRuleSetAccess.Lock()
+	defer s.inbound.bypassRuleSetAccess.Unlock()
+	if s.inbound.bypassRuleSetNeedsRetry {
+		return nil, E.New("shared bypass policy refresh pending")
+	}
 	redirectIPv6 := netip.Prefix{}
 	if s.inbound.sharedRewriteIPv6Enabled() {
 		redirectIPv6 = s.inbound.redirectIPv6Prefix
@@ -118,7 +124,6 @@ func (s *sharedRewrite) prepareBackend() (*ECommon.SharedNetworkBackend, error) 
 	if err != nil {
 		return nil, err
 	}
-	s.inbound.bypassRuleSetAccess.Lock()
 	if cgroupBackend != nil && !ownBypassCIDR {
 		ipv4Count, ipv6Count := cgroupBackend.BypassCIDRCount()
 		err = backend.SetBypassCIDRState(ipv4Count, ipv6Count)
@@ -128,7 +133,6 @@ func (s *sharedRewrite) prepareBackend() (*ECommon.SharedNetworkBackend, error) 
 	if err == nil {
 		s.setSharedBackend(backend)
 	}
-	s.inbound.bypassRuleSetAccess.Unlock()
 	if err != nil {
 		return nil, E.Errors(err, backend.Close())
 	}
@@ -220,6 +224,7 @@ func (s *sharedRewrite) takeSharedBackend() *ECommon.SharedNetworkBackend {
 	backend := s.sharedBackend
 	s.sharedBackend = nil
 	s.backendAccess.Unlock()
+	s.inbound.bypassPolicyState.refreshBackends(s.inbound.bypassPolicyBackendNames())
 	return backend
 }
 
@@ -227,6 +232,8 @@ func (s *sharedRewrite) setSharedBackend(backend *ECommon.SharedNetworkBackend) 
 	s.backendAccess.Lock()
 	s.sharedBackend = backend
 	s.backendAccess.Unlock()
+	localBackends, sharedBackends := s.inbound.bypassPolicyBackendNames()
+	s.inbound.bypassPolicyState.refreshBackends(localBackends, sharedBackends)
 }
 
 // purgeUDP resets client-facing UDP state after the attachment set changes.

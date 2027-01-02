@@ -58,6 +58,42 @@ func tunMetadata(addr string) *C.Metadata {
 	return metadata
 }
 
+type rulePolicyListener struct {
+	C.InboundListener
+	refresh func(bool) error
+}
+
+func (l rulePolicyListener) RefreshRulePolicy(ruleMode bool) error { return l.refresh(ruleMode) }
+
+func TestSetModeKeepsStaticPolicyWithinRuleMode(t *testing.T) {
+	setMode(t, Rule)
+	previous := Listeners()
+	t.Cleanup(func() { UpdateListeners(previous) })
+	injected := errors.New("failed to remove kernel policy")
+	failRemoval, active := true, true
+	UpdateListeners(map[string]C.InboundListener{"test": rulePolicyListener{refresh: func(ruleMode bool) error {
+		if Mode() != Rule {
+			t.Fatalf("policy changed in %s mode", Mode())
+		}
+		if !ruleMode && failRemoval {
+			return injected
+		}
+		active = ruleMode
+		return nil
+	}}})
+
+	if err := SetMode(Global); !errors.Is(err, injected) || Mode() != Rule || !active {
+		t.Fatalf("failing switch: err = %v, mode = %s, static policy = %t", err, Mode(), active)
+	}
+	failRemoval = false
+	if err := SetMode(Global); err != nil || Mode() != Global || active {
+		t.Fatalf("switch to global: err = %v, mode = %s, static policy = %t", err, Mode(), active)
+	}
+	if err := SetMode(Rule); err != nil || Mode() != Rule || !active {
+		t.Fatalf("switch to rule: err = %v, mode = %s, static policy = %t", err, Mode(), active)
+	}
+}
+
 func TestEBPFBypassedDirectHonoursTheBypass(t *testing.T) {
 	direct := installDirectProxy(t)
 	bypassPrefix(t, "10.0.0.0/8")

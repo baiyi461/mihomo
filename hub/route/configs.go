@@ -339,6 +339,14 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if general.Mode != nil {
+		if err := tunnel.SetMode(*general.Mode); err != nil {
+			render.Status(r, http.StatusInternalServerError)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
+	}
+
 	if general.AllowLan != nil {
 		listener.SetAllowLan(*general.AllowLan)
 	}
@@ -386,10 +394,6 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	listener.PatchTuic(func(last LC.TuicServer) LC.TuicServer {
 		return pointerOrDefaultTuicServer(general.TuicServer, last)
 	}, tunnel.Tunnel)
-
-	if general.Mode != nil {
-		tunnel.SetMode(*general.Mode)
-	}
 
 	if general.FindProcessMode != nil {
 		tunnel.SetFindProcessMode(*general.FindProcessMode)

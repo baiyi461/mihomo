@@ -574,25 +574,24 @@ INLINE int handle_v4(
         SB_EBPF_CGROUP_FLAG_FAKEIP_IPV4,
         config->fakeip_ipv4_prefix,
         config->fakeip_ipv4_mask);
-    bool force_exclude = local_force_v4(destination_bytes);
-    if (!force_exclude && (port_bypassed(config, protocol, port) ||
+    bool force_intercept = force_fakeip || local_force_v4(destination_bytes);
+    if (!force_intercept && (port_bypassed(config, protocol, port) ||
         (port == 53U && config->dns_mode == SB_EBPF_DNS_MODE_OFF))) return 1;
-    force_fakeip = force_fakeip || force_exclude;
     // UID policy belongs to the task sending, not to the socket, so it goes
     // ahead of the UDP flow cache: a socket that a bypassed UID inherited or
     // shares must not reuse the proxy decision cached for an earlier sender. A
     // fake-ip destination resolves only through the proxy, so it is intercepted
     // whatever the UID, as the TC path does. Hijacked DNS already was.
-    if (!force_dns && !force_fakeip && uid_bypassed(config)) return 1;
+    if (!force_dns && !force_intercept && uid_bypassed(config)) return 1;
     if (!connect_hook) {
         int cached = flow_action(
             ctx, config, AF_INET_VALUE, protocol, port, flow_address, cookie, false);
-        if (cached == FLOW_CACHE_PROXY || (!intercept_dns && cached == FLOW_CACHE_BYPASS)) return 1;
+        if (cached == FLOW_CACHE_PROXY || (!intercept_dns && !force_intercept && cached == FLOW_CACHE_BYPASS)) return 1;
     }
     if (!intercept_dns) {
-        if (sb_ebpf_ipv4_safety_bypass(destination_bytes)) return 1;
-        if ((config->flags & SB_EBPF_CGROUP_FLAG_HOST_IPV4) != 0U && host_ipv4(destination)) return 1;
-        if (!force_fakeip &&
+        if (!force_fakeip && sb_ebpf_ipv4_safety_bypass(destination_bytes)) return 1;
+        if (!force_intercept && (config->flags & SB_EBPF_CGROUP_FLAG_HOST_IPV4) != 0U && host_ipv4(destination)) return 1;
+        if (!force_intercept &&
             (((config->flags & SB_EBPF_CGROUP_FLAG_BYPASS_PRIVATE_ADDRESS) != 0U &&
                 sb_ebpf_ipv4_private_address(destination_bytes)) ||
              ((config->flags & SB_EBPF_CGROUP_FLAG_BYPASS_IPV4) != 0U &&
@@ -674,22 +673,20 @@ INLINE int handle_v6(
             SB_EBPF_CGROUP_FLAG_FAKEIP_IPV4,
             config->fakeip_ipv4_prefix,
             config->fakeip_ipv4_mask);
-        bool force_exclude = local_force_v4(destination_bytes);
-        if (!force_exclude && (port_bypassed(config, protocol, port) ||
+        bool force_intercept = force_fakeip || local_force_v4(destination_bytes);
+        if (!force_intercept && (port_bypassed(config, protocol, port) ||
             (port == 53U && config->dns_mode == SB_EBPF_DNS_MODE_OFF))) return 1;
-        force_fakeip = force_fakeip || force_exclude;
-        // UID policy goes ahead of the UDP flow cache and yields to fake-ip; see
-        // handle_v4.
-        if (!force_dns && !force_fakeip && uid_bypassed(config)) return 1;
+        // UID policy yields to forced-intercept destinations; see handle_v4.
+        if (!force_dns && !force_intercept && uid_bypassed(config)) return 1;
         if (!connect_hook) {
             int cached = flow_action(
                 ctx, config, AF_INET_VALUE, protocol, port, flow_address, cookie, true);
-            if (cached == FLOW_CACHE_PROXY || (!intercept_dns && cached == FLOW_CACHE_BYPASS)) return 1;
+            if (cached == FLOW_CACHE_PROXY || (!intercept_dns && !force_intercept && cached == FLOW_CACHE_BYPASS)) return 1;
         }
         if (!intercept_dns) {
-            if (sb_ebpf_ipv4_safety_bypass(destination_bytes)) return 1;
-            if ((config->flags & SB_EBPF_CGROUP_FLAG_HOST_IPV4) != 0U && host_ipv4(destination)) return 1;
-            if (!force_fakeip &&
+            if (!force_fakeip && sb_ebpf_ipv4_safety_bypass(destination_bytes)) return 1;
+            if (!force_intercept && (config->flags & SB_EBPF_CGROUP_FLAG_HOST_IPV4) != 0U && host_ipv4(destination)) return 1;
+            if (!force_intercept &&
                 (((config->flags & SB_EBPF_CGROUP_FLAG_BYPASS_PRIVATE_ADDRESS) != 0U &&
                     sb_ebpf_ipv4_private_address(destination_bytes)) ||
                  ((config->flags & SB_EBPF_CGROUP_FLAG_BYPASS_IPV4) != 0U &&
@@ -738,22 +735,20 @@ INLINE int handle_v6(
         SB_EBPF_CGROUP_FLAG_FAKEIP_IPV6,
         config->fakeip_ipv6_prefix,
         config->fakeip_ipv6_mask);
-    bool force_exclude = local_force_v6((const __u8 *)address);
-    if (!force_exclude && (port_bypassed(config, protocol, port) ||
+    bool force_intercept = force_fakeip || local_force_v6((const __u8 *)address);
+    if (!force_intercept && (port_bypassed(config, protocol, port) ||
         (port == 53U && config->dns_mode == SB_EBPF_DNS_MODE_OFF))) return 1;
-    force_fakeip = force_fakeip || force_exclude;
-    // UID policy goes ahead of the UDP flow cache and yields to fake-ip; see
-    // handle_v4.
-    if (!force_dns && !force_fakeip && uid_bypassed(config)) return 1;
+    // UID policy yields to forced-intercept destinations; see handle_v4.
+    if (!force_dns && !force_intercept && uid_bypassed(config)) return 1;
     if (!connect_hook) {
         int cached = flow_action(
             ctx, config, AF_INET6_VALUE, protocol, port, flow_address, cookie, false);
-        if (cached == FLOW_CACHE_PROXY || (!intercept_dns && cached == FLOW_CACHE_BYPASS)) return 1;
+        if (cached == FLOW_CACHE_PROXY || (!intercept_dns && !force_intercept && cached == FLOW_CACHE_BYPASS)) return 1;
     }
     if (!intercept_dns) {
-        if (sb_ebpf_ipv6_safety_bypass((const __u8 *)address)) return 1;
-        if ((config->flags & SB_EBPF_CGROUP_FLAG_HOST_IPV6) != 0U && host_ipv6(address)) return 1;
-        if (!force_fakeip &&
+        if (!force_fakeip && sb_ebpf_ipv6_safety_bypass((const __u8 *)address)) return 1;
+        if (!force_intercept && (config->flags & SB_EBPF_CGROUP_FLAG_HOST_IPV6) != 0U && host_ipv6(address)) return 1;
+        if (!force_intercept &&
             (((config->flags & SB_EBPF_CGROUP_FLAG_BYPASS_PRIVATE_ADDRESS) != 0U &&
                 sb_ebpf_ipv6_private_address((const __u8 *)address)) ||
              ((config->flags & SB_EBPF_CGROUP_FLAG_BYPASS_IPV6) != 0U &&

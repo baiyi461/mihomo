@@ -71,6 +71,7 @@ type SharedNetworkBackend struct {
 	bypassIPv6MapFD     int
 	bypassIPv4CIDR      []netip.Prefix
 	bypassIPv6CIDR      []netip.Prefix
+	bypassPortEntries   []tcPortPolicyEntry
 	bypassIPv4Count     int
 	bypassIPv6Count     int
 	includeSourceIPv4   []netip.Prefix
@@ -196,13 +197,14 @@ func PrepareSharedNetwork(cgroupBackend *CgroupBackend, config SharedNetworkConf
 		bypassIPv6MapFD = bypassIPv6Map.FD()
 	}
 	backend := &SharedNetworkBackend{
-		mapCapacity:     config.MapCapacity,
-		runtime:         runtimeState,
-		bypassIPv4Map:   bypassIPv4Map,
-		bypassIPv6Map:   bypassIPv6Map,
-		bypassIPv4MapFD: bypassIPv4MapFD,
-		bypassIPv6MapFD: bypassIPv6MapFD,
-		flowWake:        make(chan struct{}, 1),
+		mapCapacity:       config.MapCapacity,
+		runtime:           runtimeState,
+		bypassIPv4Map:     bypassIPv4Map,
+		bypassIPv6Map:     bypassIPv6Map,
+		bypassIPv4MapFD:   bypassIPv4MapFD,
+		bypassIPv6MapFD:   bypassIPv6MapFD,
+		flowWake:          make(chan struct{}, 1),
+		bypassPortEntries: append([]tcPortPolicyEntry(nil), policy.sharedBypassPortEntries...),
 	}
 	backend.control.ListenerPort = config.ListenerPort
 	backend.control.DNSMode = policy.sharedDNSMode

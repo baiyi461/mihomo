@@ -44,18 +44,25 @@ type reversibleStep struct {
 // step that writes a single control record has no partial state to leave
 // behind, so restoring its own field is all the rollback there is.
 func applyReversibleSteps(steps []reversibleStep) error {
+	err, _ := applyReversibleStepsTracked(steps)
+	return err
+}
+
+func applyReversibleStepsTracked(steps []reversibleStep) (error, bool) {
 	var applied []reversibleStep
 	for _, step := range steps {
 		if err := step.apply(); err != nil {
 			err = E.Cause(err, "apply ", step.name)
+			rollbackFailed := false
 			for _, undo := range slices.Backward(applied) {
 				if undoErr := undo.revert(); undoErr != nil {
+					rollbackFailed = true
 					err = E.Errors(err, E.Cause(undoErr, "restore ", undo.name))
 				}
 			}
-			return err
+			return err, rollbackFailed
 		}
 		applied = append(applied, step)
 	}
-	return nil
+	return nil, false
 }

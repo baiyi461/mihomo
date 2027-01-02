@@ -70,16 +70,25 @@ INLINE bool source_mac_matches(const __u8 source[6], __u32 flags, __u32 flag, bo
     return map_lookup(&shared_exclude_source_mac, &key) != 0;
 }
 
-INLINE bool shared_port_bypassed(
+// Port-map values: 1 keeps the existing pass/bypass behavior, 3 drops the
+// flow only when it would otherwise be selected and no pass exception applies.
+#define SB_SHARED_PORT_ACTION_NONE 0U
+#define SB_SHARED_PORT_ACTION_BYPASS 1U
+#define SB_SHARED_PORT_ACTION_DROP_IF_SELECTED 3U
+
+INLINE __u8 shared_port_action(
     __u8 protocol,
     __u16 destination_port,
     const struct sb_shared_control *control) {
-    if ((control->flags & SB_SHARED_FLAG_BYPASS_PORT) == 0U) return false;
+    if ((control->flags & SB_SHARED_FLAG_BYPASS_PORT) == 0U) return SB_SHARED_PORT_ACTION_NONE;
     struct sb_shared_port_key key = {
         .protocol = protocol,
         .port = destination_port,
     };
-    return map_lookup(&shared_bypass_port, &key) != 0;
+    __u8 *value = map_lookup(&shared_bypass_port, &key);
+    if (value == 0) return SB_SHARED_PORT_ACTION_NONE;
+    if (*value == SB_SHARED_PORT_ACTION_DROP_IF_SELECTED) return SB_SHARED_PORT_ACTION_DROP_IF_SELECTED;
+    return SB_SHARED_PORT_ACTION_BYPASS;
 }
 
 INLINE bool ipv4_client_selected(
@@ -126,22 +135,22 @@ INLINE __u8 ipv4_policy(
     __u16 source_port,
     __u16 destination_port,
     const struct sb_shared_control *control) {
-    if (sb_ebpf_ipv4_safety_bypass(destination)) return SB_SHARED_POLICY_BYPASS;
     bool force_fakeip = sb_ebpf_must_intercept_fakeip_ipv4(
         destination,
         control->flags,
         SB_SHARED_FLAG_FAKEIP_IPV4,
         control->fakeip_ipv4_prefix,
         control->fakeip_ipv4_mask);
+    if (!force_fakeip && sb_ebpf_ipv4_safety_bypass(destination)) return SB_SHARED_POLICY_BYPASS;
     if (!force_fakeip && (control->flags & SB_SHARED_FLAG_BYPASS_PRIVATE_ADDRESS) != 0U &&
         sb_ebpf_ipv4_private_address(destination)) return SB_SHARED_POLICY_BYPASS;
+    if (force_fakeip) return SB_SHARED_POLICY_PROXY;
     __u32 map_policy_flags = control->flags &
         (SB_SHARED_FLAG_HOST_IPV4 | SB_SHARED_FLAG_BYPASS_IPV4);
     struct sb_lpm4_key key = {.prefixlen = 32U};
     __builtin_memcpy(key.addr, destination, 4U);
     if ((map_policy_flags & SB_SHARED_FLAG_HOST_IPV4) != 0U &&
         map_lookup(&shared_host_ipv4, &key) != 0) return SB_SHARED_POLICY_BYPASS;
-    if (force_fakeip) return SB_SHARED_POLICY_PROXY;
     if (map_policy_flags == 0U) return SB_SHARED_POLICY_PROXY;
     if ((map_policy_flags & SB_SHARED_FLAG_BYPASS_IPV4) == 0U) return SB_SHARED_POLICY_PROXY;
     return map_lookup(&shared_bypass_ipv4, &key) == 0
@@ -155,15 +164,16 @@ INLINE __u8 ipv6_policy(
     __u16 source_port,
     __u16 destination_port,
     const struct sb_shared_control *control) {
-    if (sb_ebpf_ipv6_safety_bypass(destination)) return SB_SHARED_POLICY_BYPASS;
     bool force_fakeip = sb_ebpf_must_intercept_fakeip_ipv6(
         destination,
         control->flags,
         SB_SHARED_FLAG_FAKEIP_IPV6,
         control->fakeip_ipv6_prefix,
         control->fakeip_ipv6_mask);
+    if (!force_fakeip && sb_ebpf_ipv6_safety_bypass(destination)) return SB_SHARED_POLICY_BYPASS;
     if (!force_fakeip && (control->flags & SB_SHARED_FLAG_BYPASS_PRIVATE_ADDRESS) != 0U &&
         sb_ebpf_ipv6_private_address(destination)) return SB_SHARED_POLICY_BYPASS;
+    if (force_fakeip) return SB_SHARED_POLICY_PROXY;
     __u32 map_policy_flags = control->flags &
         (SB_SHARED_FLAG_HOST_IPV6 | SB_SHARED_FLAG_BYPASS_IPV6);
     struct sb_lpm6_key key = {.prefixlen = 128U};
@@ -171,7 +181,6 @@ INLINE __u8 ipv6_policy(
     if ((map_policy_flags & SB_SHARED_FLAG_HOST_IPV6) != 0U && map_lookup(&shared_host_ipv6, &key) != 0) {
         return SB_SHARED_POLICY_BYPASS;
     }
-    if (force_fakeip) return SB_SHARED_POLICY_PROXY;
     if (map_policy_flags == 0U) return SB_SHARED_POLICY_PROXY;
     if ((map_policy_flags & SB_SHARED_FLAG_BYPASS_IPV6) == 0U) return SB_SHARED_POLICY_PROXY;
     return map_lookup(&shared_bypass_ipv6, &key) == 0

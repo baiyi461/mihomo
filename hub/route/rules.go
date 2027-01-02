@@ -1,6 +1,7 @@
 package route
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/metacubex/mihomo/constant"
@@ -82,16 +83,35 @@ func disableRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	type ruleState struct {
+		wrapper  constant.RuleWrapper
+		disabled bool
+	}
+	var changed []ruleState
 	if len(payload) != 0 {
 		rules := tunnel.Rules()
 		for index, disabled := range payload {
 			if index < 0 || index >= len(rules) {
 				continue
 			}
-			rule := rules[index]
-			if ruleWrapper, ok := rule.(constant.RuleWrapper); ok {
-				ruleWrapper.SetDisabled(disabled)
+			if wrapper, ok := rules[index].(constant.RuleWrapper); ok && wrapper.IsDisabled() != disabled {
+				changed = append(changed, ruleState{wrapper: wrapper, disabled: wrapper.IsDisabled()})
+				wrapper.SetDisabled(disabled)
 			}
+		}
+	}
+
+	if len(changed) > 0 {
+		if err := tunnel.RefreshRulePolicies(); err != nil {
+			for _, state := range changed {
+				state.wrapper.SetDisabled(state.disabled)
+			}
+			if rollbackErr := tunnel.RefreshRulePolicies(); rollbackErr != nil {
+				err = fmt.Errorf("%w; restore previous rule policy: %v", err, rollbackErr)
+			}
+			render.Status(r, http.StatusInternalServerError)
+			render.JSON(w, r, newError(err.Error()))
+			return
 		}
 	}
 

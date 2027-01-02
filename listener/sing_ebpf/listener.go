@@ -34,12 +34,15 @@ type internalListenerHandler interface {
 }
 
 type internalListener struct {
-	network  string
-	ipv6     bool
-	listener net.Listener
-	packet   net.PacketConn
-	closed   chan struct{}
-	handler  internalListenerHandler
+	network        string
+	ipv6           bool
+	listener       net.Listener
+	packet         net.PacketConn
+	closed         chan struct{}
+	handler        internalListenerHandler
+	closeOnce      sync.Once
+	listenerClosed bool
+	packetClosed   bool
 }
 
 type internalListenerSet struct {
@@ -123,33 +126,69 @@ func listenerPort(current *internalListener) (uint16, error) {
 	return uint16(port), nil
 }
 
+func (l *internalListener) close() error {
+	if l == nil {
+		return nil
+	}
+	l.closeOnce.Do(func() {
+		if l.closed != nil {
+			close(l.closed)
+		}
+	})
+	var closeErr error
+	if l.listener != nil && !l.listenerClosed {
+		err := l.listener.Close()
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			l.listenerClosed = true
+		} else {
+			closeErr = E.Errors(closeErr, err)
+		}
+	}
+	if l.packet != nil && !l.packetClosed {
+		err := l.packet.Close()
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			l.packetClosed = true
+		} else {
+			closeErr = E.Errors(closeErr, err)
+		}
+	}
+	return closeErr
+}
+
+func (l *internalListener) isClosed() bool {
+	return l == nil || (l.listener == nil || l.listenerClosed) && (l.packet == nil || l.packetClosed)
+}
+
 func (s *internalListenerSet) close() error {
 	s.access.Lock()
 	defer s.access.Unlock()
-	listeners := []*internalListener{s.tcp4, s.tcp6, s.udp4, s.udp6}
-	s.tcp4 = nil
-	s.tcp6 = nil
-	s.udp4 = nil
-	s.udp6 = nil
-	s.port = 0
 	var closeErr error
-	for _, current := range listeners {
+	for _, slot := range []**internalListener{&s.tcp4, &s.tcp6, &s.udp4, &s.udp6} {
+		current := *slot
 		if current == nil {
 			continue
 		}
-		close(current.closed)
-		if current.listener != nil {
-			closeErr = E.Errors(closeErr, current.listener.Close())
+		if err := current.close(); err != nil {
+			closeErr = E.Errors(closeErr, err)
 		}
-		if current.packet != nil {
-			closeErr = E.Errors(closeErr, current.packet.Close())
+		if current.isClosed() {
+			*slot = nil
 		}
+	}
+	if s.isClosed() {
+		s.port = 0
 	}
 	return closeErr
 }
 
 func (s *internalListenerSet) isClosed() bool {
 	return s.tcp4 == nil && s.tcp6 == nil && s.udp4 == nil && s.udp6 == nil
+}
+
+func (s *internalListenerSet) hasResources() bool {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return !s.isClosed()
 }
 
 func (s *internalListenerSet) selectedPort() uint16 {

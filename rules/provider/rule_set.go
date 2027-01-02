@@ -59,6 +59,16 @@ func (rs *RuleSet) ProviderNames() []string {
 	return []string{rs.ruleProviderName}
 }
 
+// StaticDestinationIPCIDR reports whether this rule set can be represented by
+// a destination CIDR map without resolving or inspecting packet payloads.
+func (rs *RuleSet) StaticDestinationIPCIDR() bool {
+	if rs.isSrc {
+		return false
+	}
+	provider, ok := rs.getProvider()
+	return ok && provider.Behavior() == P.IPCIDR
+}
+
 func (rs *RuleSet) getProvider() (P.RuleProvider, bool) {
 	pp, ok := tunnel.RuleProviders()[rs.ruleProviderName]
 	return pp, ok

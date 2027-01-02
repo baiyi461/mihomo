@@ -175,6 +175,18 @@ Field behavior:
   path reads a table of its own. The TUN coexistence policy uses every role's
   rule sets together. Bypass applies to real destination IPs only and does not
   trigger an upstream lookup before answering a Fake IP query.
+- Ordered static route pre-match compiles only the leading unconditional
+  `DIRECT` destination `IP-CIDR`, `DST-PORT`, and RuleSet rules whose provider
+  behavior is `ipcidr`. `REJECT-DROP` is compiled only for `DST-PORT` on TC
+  data planes; cgroup keeps it in the core. Drop CIDR/RuleSet rules and any
+  unsupported condition are barriers, and the remaining ordered rules stay in
+  userspace. Source RuleSets and domain/classical providers are not eligible.
+  `DST-PORT` is expanded for enabled TCP/UDP protocols only when the selected
+  data planes can preserve FakeIP interception; otherwise it remains a userspace
+  rule. Port 53 is kept out of port policy maps so the selected DNS policy takes
+  precedence. A disabled rule is skipped. Rule, config, and provider updates
+  refresh the supported prefix transactionally across active data planes.
+  Bypassed packets no longer reach core rule counters or connection tracking.
 - `bypass-tun-direct`: whether a destination this inbound bypasses is
   connected directly when a TUN listener claims it anyway. Defaults to true.
 - `fakeip-icmp`: `off` (default) leaves ICMP alone, `reply` answers ICMP Echo
