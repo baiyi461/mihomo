@@ -20,6 +20,7 @@ on:
     paths:
       - "common/ebpf/**"
       - "listener/sing_ebpf/**"
+      - "mihomo-ebpf/**"
       - ".github/workflows/ebpf.yml"
   pull_request:
     branches:
@@ -27,6 +28,7 @@ on:
     paths:
       - "common/ebpf/**"
       - "listener/sing_ebpf/**"
+      - "mihomo-ebpf/**"
       - ".github/workflows/ebpf.yml"
   workflow_dispatch:
 
@@ -99,6 +101,10 @@ jobs:
           CGO_ENABLED: "0"
         run: make ebpf_check
 
+      - name: Run eBPF backend unit tests
+        working-directory: mihomo-ebpf
+        run: go test -count=1 -tags with_ebpf ./...
+
   # The only tests in the tree that attach a program to a kernel. Salvaged from
   # build-ebpf.yml, which never ran them. The probe decides whether this runner
   # can prove the capabilities they need and skips rather than failing when it
@@ -142,6 +148,9 @@ jobs:
           set -euo pipefail
           go mod download
           sudo -E env SING_BOX_EBPF_INTEGRATION=1 CGO_ENABLED=0 GOCACHE=/tmp/gocache go test -count=1 -tags "with_gvisor with_ebpf ebpf_integration" ./common/ebpf/... -run 'Integration'
+          cd mihomo-ebpf
+          go mod download
+          sudo -E env CGO_ENABLED=0 GOCACHE=/tmp/gocache go test -count=1 -tags "with_ebpf ebpf_integration" ./runtime
 
       - name: Copy probe log
         run: cp /tmp/ebpf-probe.log ebpf-probe.log

@@ -22,7 +22,7 @@ import (
 func TestBypassExcludeDataplanesIntegration(t *testing.T) {
 	requireEBPFIntegration(t, "run independent bypass-exclude policies")
 	policy, err := CompilePolicy(PolicyConfig{EnableTCP: true, SharedDNSMode: DNSModeOff, SharedBypassPrivate: true,
-		SharedBypassPort: []PortRange{{53, 53}}, IncludeSourceMAC: []MACAddress{{2, 0, 0, 0, 0, 99}},
+		SharedBypassPort: []PortRange{{Start: 53, End: 53}}, IncludeSourceMAC: []MACAddress{{2, 0, 0, 0, 0, 99}},
 		LocalBypassExclude:  []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16")},
 		SharedBypassExclude: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")},
 		FakeIPIPv4:          netip.MustParsePrefix("198.18.0.0/15")})
@@ -101,7 +101,7 @@ func TestCgroupForceAndReleaseEventIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer self.Close()
-	policy, err := CompilePolicy(PolicyConfig{EnableUDP: true, Local: LocalPolicy{DNSMode: DNSModeOff, BypassPrivateAddress: true, ExcludeUID: []UIDRange{{0, 0}}}, LocalBypassPort: []PortRange{{53, 53}}, LocalBypassExclude: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}, FakeIPIPv4: netip.MustParsePrefix("198.18.0.0/15")})
+	policy, err := CompilePolicy(PolicyConfig{EnableUDP: true, Local: LocalPolicy{DNSMode: DNSModeOff, BypassPrivateAddress: true, ExcludeUID: []UIDRange{{0, 0}}}, LocalBypassPort: []PortRange{{Start: 53, End: 53}}, LocalBypassExclude: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}, FakeIPIPv4: netip.MustParsePrefix("198.18.0.0/15")})
 	if err != nil {
 		t.Fatal(err)
 	}

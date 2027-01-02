@@ -1,1 +1,4 @@
+native/* text eol=lf
+internal/bpfgen/*.go text eol=lf
+internal/bpfgen/manifest.txt text eol=lf
 internal/bpfgen/*.o binary

@@ -178,16 +178,17 @@ windows-arm64:
 windows-arm32v7:
 	GOARCH=arm GOOS=windows GOARM=7 $(GOBUILD) -o $(BINDIR)/$(NAME)-$@.exe
 
-# eBPF inbound builds require the with_ebpf build tag and the pre-generated BPF
-# objects in common/ebpf/internal/bpfgen (bpf2go output, committed). The
-# cilium/ebpf loader is pure Go, so cgo is not required.
+# eBPF inbound builds use with_ebpf and embed the objects from mihomo-ebpf.
+# Keep generating and checking the legacy objects for common/ebpf as well.
 EBPF_TAGS=with_gvisor with_ebpf
 
 ebpf_generate:
 	$(MAKE) -C common/ebpf generate
+	$(MAKE) -C mihomo-ebpf generate
 
 ebpf_check:
 	$(MAKE) -C common/ebpf check
+	$(MAKE) -C mihomo-ebpf check
 
 linux-amd64-ebpf: ebpf_generate
 	CGO_ENABLED=1 GOARCH=amd64 GOOS=linux GOAMD64=v3 go build -tags "$(EBPF_TAGS)" -trimpath -ldflags '-X "github.com/metacubex/mihomo/constant.Version=$(VERSION)" -X "github.com/metacubex/mihomo/constant.BuildTime=$(BUILDTIME)" -w -s -buildid=' -o $(BINDIR)/$(NAME)-$@
