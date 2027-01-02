@@ -7,7 +7,6 @@ import (
 	"time"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 )
 
 func (i *Inbound) requestTCFlowSweep() {
@@ -58,16 +57,16 @@ func (i *Inbound) sweepTCFlows() (MEBPF.TCFlowSweepResult, error) {
 	return result, err
 }
 
-func (i *Inbound) tcMapMaintenance() []ECommon.MapMaintenance {
+func (i *Inbound) tcMapMaintenance() []mapMaintenance {
 	i.tcMaintenanceMu.Lock()
 	defer i.tcMaintenanceMu.Unlock()
 	if i.tcMaintenance[0].Passes == 0 {
 		return nil
 	}
-	return []ECommon.MapMaintenance{i.tcMaintenance[0], i.tcMaintenance[1]}
+	return []mapMaintenance{i.tcMaintenance[0], i.tcMaintenance[1]}
 }
 
-func (i *Inbound) tcPortDecisions(ranges []ECommon.PortRange, shared bool) []MEBPF.PortDecision {
+func (i *Inbound) tcPortDecisions(ranges []portRange, shared bool) []MEBPF.PortDecision {
 	mode := i.localDNSMode
 	if shared {
 		mode = i.sharedDNSMode
@@ -115,17 +114,20 @@ func (i *Inbound) compileTCPolicy() (MEBPF.CompiledPolicy, error) {
 
 // sharedActionScope keeps both shared backends on the same ordered policy.
 func (i *Inbound) sharedActionScope(force []MEBPF.CIDRDecision) MEBPF.ActionScope {
-	scope := MEBPF.ActionScope{
-		Default:         MEBPF.DecisionIntercept,
-		DestinationCIDR: append(force, cgroupPassDecisions(i.sharedBypassRuleSetPolicy, i.sharedBypassPrivate)...),
-		DestinationPort: i.tcPortDecisions(effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode), true),
-	}
+	scope := i.sharedSourceScope()
+	scope.DestinationCIDR = append(force, cgroupPassDecisions(i.sharedBypassRuleSetPolicy, i.sharedBypassPrivate)...)
+	scope.DestinationPort = i.tcPortDecisions(effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode), true)
+	return scope
+}
+
+func (i *Inbound) sharedSourceScope() MEBPF.ActionScope {
+	scope := MEBPF.ActionScope{Default: MEBPF.DecisionIntercept}
 	if len(i.sharedOptions.IncludeSourceCIDR)+len(i.sharedIncludeMAC) > 0 {
 		scope.Default = MEBPF.DecisionPass
 	}
 	for _, rule := range []struct {
 		cidrs  []netip.Prefix
-		macs   []ECommon.MACAddress
+		macs   []MEBPF.MACAddress
 		action MEBPF.Decision
 	}{
 		{i.sharedOptions.IncludeSourceCIDR, i.sharedIncludeMAC, MEBPF.DecisionIntercept},
@@ -156,7 +158,7 @@ func (i *Inbound) sharedRewriteForcedDestinations(ipv4, ipv6 netip.Prefix) []MEB
 	return tcForcedDecisions(i.sharedBypassExclude, ipv4, ipv6, i.fakeIPICMPReply)
 }
 
-func (i *Inbound) sharedRewritePortDecisions(ranges []ECommon.PortRange) []MEBPF.PortDecision {
+func (i *Inbound) sharedRewritePortDecisions(ranges []portRange) []MEBPF.PortDecision {
 	decisions := i.tcPortDecisions(ranges, true)
 	for index := range decisions {
 		decision := &decisions[index]

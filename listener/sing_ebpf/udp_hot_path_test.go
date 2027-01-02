@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	"github.com/metacubex/mihomo/common/pool"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -150,7 +150,7 @@ func TestReplyBindingReportsCgroupDataPlane(t *testing.T) {
 	client := netip.MustParseAddrPort("192.0.2.10:40000")
 	destination := netip.MustParseAddrPort("198.51.100.10:443")
 	redirect := netip.MustParseAddr("127.128.0.10")
-	table.setCgroupBindingState(client, ECommon.OriginalDestination{Destination: destination}, redirect)
+	table.setCgroupBindingState(client, MEBPF.OriginalDestination{Destination: destination}, redirect)
 
 	state, _ := table.load(client)
 	binding, loaded, cgroup := state.replyBinding(destination)

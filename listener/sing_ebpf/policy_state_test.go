@@ -5,8 +5,6 @@ package sing_ebpf
 import (
 	"net/netip"
 	"testing"
-
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 )
 
 func TestPolicyConvergenceTracksPortOnlyRefreshes(t *testing.T) {
@@ -17,7 +15,7 @@ func TestPolicyConvergenceTracksPortOnlyRefreshes(t *testing.T) {
 	state.commit([]string{"cgroup"}, []string{"shared_packet_rewrite"})
 	before := state.snapshot()
 
-	next := policyScopeSnapshot{prefixes: prefixes, ports: []ECommon.PortRange{{Start: 443, End: 443}}}
+	next := policyScopeSnapshot{prefixes: prefixes, ports: []portRange{{Start: 443, End: 443}}}
 	state.expect(next, previous)
 	state.fail(false)
 	failed := state.snapshot()

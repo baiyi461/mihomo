@@ -17,7 +17,7 @@ import (
 	EBPFRuntime "github.com/metacubex/mihomo-ebpf/runtime"
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/atomic"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -70,12 +70,12 @@ type Inbound struct {
 	sharedIPv6          bool
 	sharedBypassPrivate bool
 	tcPriority          uint16
-	localPolicy         ECommon.LocalPolicy
+	localPolicy         localPolicyConfig
 	sharedOptions       LC.EBPFShared
-	sharedIncludeMAC    []ECommon.MACAddress
-	sharedExcludeMAC    []ECommon.MACAddress
-	localBypassPort     []ECommon.PortRange
-	sharedBypassPort    []ECommon.PortRange
+	sharedIncludeMAC    []MEBPF.MACAddress
+	sharedExcludeMAC    []MEBPF.MACAddress
+	localBypassPort     []portRange
+	sharedBypassPort    []portRange
 	localBypassExclude  []netip.Prefix
 	sharedBypassExclude []netip.Prefix
 	fakeIPIPv4Prefix    netip.Prefix
@@ -124,7 +124,7 @@ type Inbound struct {
 	tcDataPlane       EBPFRuntime.TCRuntime
 	tcFlowWake        chan struct{}
 	tcMaintenanceMu   sync.Mutex
-	tcMaintenance     [2]ECommon.MapMaintenance
+	tcMaintenance     [2]mapMaintenance
 	tcDataPlaneAccess sync.RWMutex
 	interfaceMonitor  tcInterfaceMonitor
 	lifecycleAccess   sync.RWMutex
@@ -134,8 +134,8 @@ type Inbound struct {
 
 	ruleSource               staticRuleSource
 	staticBypassCIDR         []netip.Prefix
-	staticBypassPorts        []ECommon.PortRange
-	appliedStaticBypassPorts []ECommon.PortRange
+	staticBypassPorts        []portRange
+	appliedStaticBypassPorts []portRange
 
 	// providerTunnel is the tunnel's rule-provider registry. Bypass rule sets
 	// are resolved through it by name on every refresh instead of being
@@ -167,10 +167,10 @@ type Inbound struct {
 	bypassRuleSetStarted    bool
 	staticBypassRuleSetTags []string
 	bypassCIDR              []netip.Prefix
-	bypassRuleSetPolicy     ECommon.BypassCIDRPolicy
+	bypassRuleSetPolicy     MEBPF.BypassCIDRPolicy
 	// sharedBypassRuleSetPolicy is the policy the shared data planes hold. It
 	// is bypassRuleSetPolicy itself unless bypassSplit.
-	sharedBypassRuleSetPolicy ECommon.BypassCIDRPolicy
+	sharedBypassRuleSetPolicy MEBPF.BypassCIDRPolicy
 	// bypassRuleSetNeedsRetry records that a refresh failed and the previous
 	// policy is still live. Nothing else will ask for that refresh again --
 	// rule-provider callbacks are the only other driver -- so the
@@ -343,9 +343,7 @@ func New(ctx context.Context, options LC.EBPF, tunnel C.Tunnel, additions ...inb
 		sharedOptions:       sharedOptions,
 		sharedIncludeMAC:    sharedIncludeMAC,
 		sharedExcludeMAC:    sharedExcludeMAC,
-		localPolicy: ECommon.LocalPolicy{
-			EnableBypassCIDR:     true,
-			DNSMode:              toCommonDNSMode(localDNSMode),
+		localPolicy: localPolicyConfig{
 			BypassPrivateAddress: options.Local.BypassPrivateAddress == nil || *options.Local.BypassPrivateAddress,
 			IncludeUIDConfigured: len(options.Local.IncludeUID) > 0 ||
 				len(options.Local.IncludeUIDRange) > 0 || len(options.Local.IncludePackage) > 0,
@@ -440,35 +438,6 @@ func (i *Inbound) validatePolicy() error {
 	i.policyAccess.Lock()
 	defer i.policyAccess.Unlock()
 	return i.validatePolicyLocked()
-}
-
-// validatePolicyLocked expects policyAccess to be held for writing.
-func (i *Inbound) validatePolicyLocked() error {
-	localPolicy := i.localPolicy
-	localPolicy.EnableBypassCIDR = true
-	_, err := ECommon.CompilePolicy(ECommon.PolicyConfig{
-		EnableTCP:           i.enableTCP,
-		EnableUDP:           i.enableUDP,
-		Local:               localPolicy,
-		SharedDNSMode:       toCommonDNSMode(i.sharedDNSMode),
-		LocalBypassExclude:  i.localBypassExclude,
-		SharedBypassExclude: i.sharedBypassExclude,
-		SharedBypassPrivate: i.sharedBypassPrivate,
-		FakeIPIPv4:          i.fakeIPIPv4Prefix,
-		FakeIPIPv6:          i.fakeIPIPv6Prefix,
-		IncludeSourceCIDR:   i.sharedOptions.IncludeSourceCIDR,
-		ExcludeSourceCIDR:   i.sharedOptions.ExcludeSourceCIDR,
-		IncludeSourceMAC:    i.sharedIncludeMAC,
-		ExcludeSourceMAC:    i.sharedExcludeMAC,
-		LocalBypassPort:     effectiveBypassPortRanges(i.localBypassPort, i.staticBypassPorts, i.localDNSMode),
-		SharedBypassPort:    effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode),
-		LocalAllowPortDrop:  i.localTCEnabled(),
-		SharedAllowPortDrop: i.sharedEnabled,
-	})
-	if err != nil {
-		return E.Cause(err, "compile eBPF policy")
-	}
-	return nil
 }
 
 func (i *Inbound) resolveProcessPolicy() error {

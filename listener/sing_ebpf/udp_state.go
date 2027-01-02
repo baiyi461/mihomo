@@ -11,7 +11,7 @@ import (
 	"time"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	commonEBPF "github.com/metacubex/mihomo/common/ebpf"
+
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -48,7 +48,7 @@ type udpClientState struct {
 	replyAliasCount uint16
 	closed          bool
 	// Only cgroup clients allocate this index.
-	cgroupOriginals map[netip.Addr]commonEBPF.OriginalDestination
+	cgroupOriginals map[netip.Addr]MEBPF.OriginalDestination
 	// lAddr is the address the tunnel keys its NAT table on, built once per
 	// client instead of formatted for every packet.
 	lAddr net.Addr
@@ -123,21 +123,21 @@ func (t *udpClientTable) loadOrCreate(client netip.AddrPort) *udpClientState {
 	return state
 }
 
-func (t *udpClientTable) cachedCgroupOriginal(client netip.AddrPort, redirectAddress netip.Addr) (commonEBPF.OriginalDestination, *udpClientState, bool) {
+func (t *udpClientTable) cachedCgroupOriginal(client netip.AddrPort, redirectAddress netip.Addr) (MEBPF.OriginalDestination, *udpClientState, bool) {
 	state, loaded := t.load(client)
 	if !loaded {
-		return commonEBPF.OriginalDestination{}, nil, false
+		return MEBPF.OriginalDestination{}, nil, false
 	}
 	state.access.RLock()
 	original, loaded := state.cgroupOriginals[redirectAddress]
 	state.access.RUnlock()
 	if !loaded {
-		return commonEBPF.OriginalDestination{}, nil, false
+		return MEBPF.OriginalDestination{}, nil, false
 	}
 	return original, state, true
 }
 
-func (t *udpClientTable) setCgroupBindingState(client netip.AddrPort, original commonEBPF.OriginalDestination, redirectAddress netip.Addr) *udpClientState {
+func (t *udpClientTable) setCgroupBindingState(client netip.AddrPort, original MEBPF.OriginalDestination, redirectAddress netip.Addr) *udpClientState {
 	state := t.loadOrCreate(client)
 	state.access.Lock()
 	previous := state.bindings[original.Destination]
@@ -145,7 +145,7 @@ func (t *udpClientTable) setCgroupBindingState(client netip.AddrPort, original c
 		state.replyAliasCount--
 	}
 	if state.cgroupOriginals == nil {
-		state.cgroupOriginals = make(map[netip.Addr]commonEBPF.OriginalDestination)
+		state.cgroupOriginals = make(map[netip.Addr]MEBPF.OriginalDestination)
 	}
 	state.cgroupOriginals[redirectAddress] = original
 	state.bindings[original.Destination] = udpRedirectBinding{
@@ -181,9 +181,9 @@ func (t *udpClientTable) setCgroupReplyBinding(client netip.AddrPort, expected *
 		return false
 	}
 	if expected.cgroupOriginals == nil {
-		expected.cgroupOriginals = make(map[netip.Addr]commonEBPF.OriginalDestination)
+		expected.cgroupOriginals = make(map[netip.Addr]MEBPF.OriginalDestination)
 	}
-	expected.cgroupOriginals[redirectAddress] = commonEBPF.OriginalDestination{Destination: destination}
+	expected.cgroupOriginals[redirectAddress] = MEBPF.OriginalDestination{Destination: destination}
 	expected.bindings[destination] = udpRedirectBinding{
 		replyAlias:      true,
 		redirectAddress: redirectAddress,

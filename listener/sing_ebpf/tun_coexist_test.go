@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"testing"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
@@ -25,7 +24,7 @@ func testInbound(t *testing.T, inbound *Inbound) *Inbound {
 func localPrivateBypass(tunDirect bool) *Inbound {
 	return &Inbound{
 		localEnabled:    true,
-		localPolicy:     ECommon.LocalPolicy{BypassPrivateAddress: true},
+		localPolicy:     localPolicyConfig{BypassPrivateAddress: true},
 		bypassTUNDirect: tunDirect,
 	}
 }
@@ -46,11 +45,11 @@ func TestPublishBypassPolicyPrivateAddress(t *testing.T) {
 			inbound.publishBypassPolicyLocked()
 
 			excludes := resolver.EBPFRouteExcludePrefixes.Load()
-			if excludes == nil || len(*excludes) != len(ECommon.PrivateAddressPrefixes()) {
+			if excludes == nil || len(*excludes) != len(privateAddressPrefixes()) {
 				t.Fatalf("expected the private set to be excluded, got %v", excludes)
 			}
 			published := resolver.EBPFBypassPolicyValue.Load()
-			if published == nil || len(published.Prefixes) != len(ECommon.PrivateAddressPrefixes()) {
+			if published == nil || len(published.Prefixes) != len(privateAddressPrefixes()) {
 				t.Fatalf("expected the private set in the published policy, got %v", published)
 			}
 			if published.DirectSet == nil || !published.DirectSet.Contains(netip.MustParseAddr("192.168.1.1")) {

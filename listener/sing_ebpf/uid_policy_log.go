@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"strings"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 )
 
-func formatUIDRanges(ranges []ECommon.UIDRange) string {
+func formatUIDRanges(ranges []MEBPF.UIDRange) string {
 	if len(ranges) == 0 {
 		return "[]"
 	}

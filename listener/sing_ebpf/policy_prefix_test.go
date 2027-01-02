@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
 )
@@ -50,9 +50,9 @@ func TestStaticBypassCompilesOrderedPortDrop(t *testing.T) {
 	if want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}; !slices.Equal(prefixes, want) {
 		t.Fatalf("prefixes = %v, want %v", prefixes, want)
 	}
-	wantPorts := []ECommon.PortRange{
-		{Start: 443, End: 443, Action: ECommon.PortPolicyDropIfSelected},
-		{Start: 80, End: 80, Action: ECommon.PortPolicyBypass},
+	wantPorts := []portRange{
+		{Start: 443, End: 443, Action: portPolicyDropIfSelected},
+		{Start: 80, End: 80, Action: portPolicyBypass},
 	}
 	if !slices.Equal(ports, wantPorts) {
 		t.Fatalf("ports = %#v, want %#v", ports, wantPorts)
@@ -60,9 +60,9 @@ func TestStaticBypassCompilesOrderedPortDrop(t *testing.T) {
 }
 
 func TestCgroupAndTCPortDecisionPrecedence(t *testing.T) {
-	ranges := []ECommon.PortRange{
-		{Start: 80, End: 80, Action: ECommon.PortPolicyDropIfSelected},
-		{Start: 53, End: 81, Action: ECommon.PortPolicyBypass},
+	ranges := []portRange{
+		{Start: 80, End: 80, Action: portPolicyDropIfSelected},
+		{Start: 53, End: 81, Action: portPolicyBypass},
 	}
 	for _, tc := range []struct {
 		mode   string

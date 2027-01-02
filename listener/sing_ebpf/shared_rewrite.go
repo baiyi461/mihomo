@@ -12,7 +12,7 @@ import (
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
 	EBPFRuntime "github.com/metacubex/mihomo-ebpf/runtime"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	"github.com/metacubex/mihomo/log"
 
 	E "github.com/metacubex/sing/common/exceptions"
@@ -45,7 +45,7 @@ type sharedRewrite struct {
 	janitorDone          chan struct{}
 	lifecycleAccess      sync.RWMutex
 	maintenanceAccess    sync.Mutex
-	maintenance          ECommon.MapMaintenance
+	maintenance          mapMaintenance
 }
 
 func newSharedRewrite(inbound *Inbound) *sharedRewrite {
@@ -269,13 +269,13 @@ func (b sharedFlowMaintenanceBackend) SweepOrphanedFlows(idle time.Duration, bud
 	return result, err
 }
 
-func (s *sharedRewrite) mapMaintenance() []ECommon.MapMaintenance {
+func (s *sharedRewrite) mapMaintenance() []mapMaintenance {
 	s.maintenanceAccess.Lock()
 	defer s.maintenanceAccess.Unlock()
 	if s.maintenance.Passes == 0 {
 		return nil
 	}
-	return []ECommon.MapMaintenance{s.maintenance}
+	return []mapMaintenance{s.maintenance}
 }
 
 type sharedFlowJanitorBackend interface {

@@ -13,7 +13,7 @@ import (
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
 	"github.com/metacubex/mihomo/adapter/inbound"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -80,7 +80,7 @@ func (i *Inbound) newCgroupTCPConnection(conn net.Conn, listenerDestination neti
 		_ = conn.Close()
 		return
 	}
-	original, err := backend.TakeOriginal(ECommon.ProtocolTCP, listenerDestination)
+	original, err := backend.TakeOriginal(MEBPF.ProtocolTCP, listenerDestination)
 	if err != nil {
 		if !errors.Is(err, unix.ENOENT) {
 			i.udpWarnings.cleanup.warn(i.logWarn, "lookup cgroup eBPF TCP original destination: ", err)
@@ -177,14 +177,14 @@ func (i *Inbound) newCgroupPacket(data []byte, redirectAddress netip.Addr, sourc
 	original, clientState, loaded := i.udpClientTable.cachedCgroupOriginal(client, redirectAddress)
 	if !loaded {
 		redirectDestination := netip.AddrPortFrom(redirectAddress, i.listeners.selectedPort())
-		resolved, err := backend.LookupOriginal(ECommon.ProtocolUDP, redirectDestination)
+		resolved, err := backend.LookupOriginal(MEBPF.ProtocolUDP, redirectDestination)
 		if errors.Is(err, unix.ENOENT) {
 			resolved, err = backend.RecoverUDPOriginal(redirectDestination)
 		}
 		if errors.Is(err, unix.ENOENT) {
 			resolved, err = backend.RecoverConnectedUDPOriginal(redirectDestination)
 		}
-		original = ECommon.OriginalDestination(resolved)
+		original = MEBPF.OriginalDestination(resolved)
 		if err != nil {
 			i.udpWarnings.originalDestination.warn(i.logWarn, "lookup cgroup eBPF UDP original destination: ", err)
 			_ = pool.Put(data)
@@ -344,7 +344,7 @@ func (i *Inbound) writeUDPReplyLocked(client netip.AddrPort, clientState *udpCli
 				// the client state closed. Drop the redirect reserved for this
 				// attempt and reuse the installed binding when there is one.
 				_ = backend.DeleteRedirect(
-					ECommon.ProtocolUDP,
+					MEBPF.ProtocolUDP,
 					netip.AddrPortFrom(redirectAddress, i.listeners.selectedPort()),
 				)
 			}

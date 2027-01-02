@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"time"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
 )
@@ -40,7 +39,7 @@ func (i *Inbound) publishBypassPolicyLocked() {
 	}
 	var routeExclude []netip.Prefix
 	if i.bypassesPrivateAddress() {
-		routeExclude = i.excludeForcedPrefixes(ECommon.PrivateAddressPrefixes())
+		routeExclude = i.excludeForcedPrefixes(privateAddressPrefixes())
 	}
 	prefixes := effectiveBypassPrefixes(routeExclude, i.bypassCIDR)
 	i.bypassPublisher.Publish(i.dnsBypassSet, prefixes, routeExclude, i.bypassTUNDirect)

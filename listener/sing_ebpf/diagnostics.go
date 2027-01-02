@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 )
 
 var ebpfDiagnostics = struct {
@@ -18,15 +18,32 @@ var ebpfDiagnostics = struct {
 	inbounds map[*Inbound]uint64
 }{inbounds: make(map[*Inbound]uint64)}
 
+// mapMaintenance reports work already performed by bounded maintenance.
+// Reading it never starts a map traversal or holds a data-plane lock.
+type mapMaintenance struct {
+	Name       string    `json:"name"`
+	Capacity   uint32    `json:"capacity"`
+	Entries    uint32    `json:"entries"`
+	UsageKnown bool      `json:"usage_known"`
+	Complete   bool      `json:"complete"`
+	Passes     uint64    `json:"passes"`
+	Scanned    uint64    `json:"scanned"`
+	Retired    uint64    `json:"retired"`
+	Removed    uint64    `json:"removed"`
+	Failures   uint64    `json:"failures"`
+	LastError  string    `json:"last_error,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
 type InboundDiagnostics struct {
 	ID              uint64                       `json:"id"`
 	Mode            string                       `json:"mode"`
 	LocalDataPlane  string                       `json:"local_data_plane"`
 	SharedDataPlane string                       `json:"shared_data_plane"`
 	SelfBypass      string                       `json:"self_bypass"`
-	Maintenance     []ECommon.MapMaintenance     `json:"maintenance"`
+	Maintenance     []mapMaintenance             `json:"maintenance"`
 	Policy          PolicyConvergenceDiagnostics `json:"policy"`
-	Resources       *ECommon.RuntimeState        `json:"resources,omitempty"`
+	Resources       *MEBPF.RuntimeState          `json:"resources,omitempty"`
 	ResourceError   string                       `json:"resource_error,omitempty"`
 }
 
@@ -54,11 +71,11 @@ func DiagnosticsSummary() []InboundDiagnostics {
 	return result
 }
 
-func collectDiagnostics(detailed bool) ([]InboundDiagnostics, map[uint64][]ECommon.RuntimeResources) {
+func collectDiagnostics(detailed bool) ([]InboundDiagnostics, map[uint64][]MEBPF.RuntimeResources) {
 	ebpfDiagnostics.RLock()
 	defer ebpfDiagnostics.RUnlock()
 	result := make([]InboundDiagnostics, 0, len(ebpfDiagnostics.inbounds))
-	resources := make(map[uint64][]ECommon.RuntimeResources)
+	resources := make(map[uint64][]MEBPF.RuntimeResources)
 	for i, id := range ebpfDiagnostics.inbounds {
 		d := InboundDiagnostics{
 			ID:              id,
@@ -68,25 +85,25 @@ func collectDiagnostics(detailed bool) ([]InboundDiagnostics, map[uint64][]EComm
 			SelfBypass:      i.selfBypassMode(),
 			Policy:          i.bypassPolicyState.snapshot(),
 		}
-		var owners []ECommon.RuntimeResources
+		var owners []MEBPF.RuntimeResources
 		if detailed {
 			if i.tcSelfBypass != nil {
-				owners = append(owners, backendRuntimeResources(i.tcSelfBypass.RuntimeResources()))
+				owners = append(owners, i.tcSelfBypass.RuntimeResources())
 			}
 			if i.processTracker != nil {
-				owners = append(owners, backendRuntimeResources(i.processTracker.RuntimeResources()))
+				owners = append(owners, i.processTracker.RuntimeResources())
 			}
 		}
 		if b := i.cgroupBackendInstance(); b != nil {
 			if detailed {
-				owners = append(owners, backendRuntimeResources(b.RuntimeResources()), backendRuntimeResources(i.cgroupSelfBypass.RuntimeResources()))
+				owners = append(owners, b.RuntimeResources(), i.cgroupSelfBypass.RuntimeResources())
 			}
 			d.Maintenance = append(d.Maintenance, b.MapMaintenance()...)
 		}
 		if detailed {
 			i.tcDataPlaneAccess.RLock()
 			if i.tcDataPlane != nil {
-				owners = append(owners, backendRuntimeResources(i.tcDataPlane.RuntimeResources()))
+				owners = append(owners, i.tcDataPlane.RuntimeResources())
 			}
 			i.tcDataPlaneAccess.RUnlock()
 		}
@@ -94,7 +111,7 @@ func collectDiagnostics(detailed bool) ([]InboundDiagnostics, map[uint64][]EComm
 		if i.sharedRewrite != nil {
 			if b := i.sharedRewrite.sharedBackendInstance(); b != nil {
 				if detailed {
-					owners = append(owners, backendRuntimeResources(b.RuntimeResources()))
+					owners = append(owners, b.RuntimeResources())
 				}
 				d.Maintenance = append(d.Maintenance, i.sharedRewrite.mapMaintenance()...)
 			}
@@ -113,7 +130,7 @@ func DiagnosticsContext(ctx context.Context) []InboundDiagnostics {
 	defer cancel()
 	result, resources := collectDiagnostics(true)
 	for index := range result {
-		state := ECommon.InspectRuntimeResourcesContext(ctx, resources[result[index].ID]...)
+		state := MEBPF.InspectRuntimeResourcesContext(ctx, resources[result[index].ID]...)
 		result[index].Resources = &state
 		if state.ProgramsError != nil {
 			result[index].ResourceError = state.ProgramsError.Error()

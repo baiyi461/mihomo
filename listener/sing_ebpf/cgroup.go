@@ -8,7 +8,7 @@ import (
 	"time"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	"github.com/metacubex/mihomo/log"
 
 	E "github.com/metacubex/sing/common/exceptions"
@@ -17,7 +17,7 @@ import (
 type cgroupBackend struct {
 	*MEBPF.CgroupBackend
 	maintenanceMu sync.Mutex
-	maintenance   ECommon.MapMaintenance
+	maintenance   mapMaintenance
 }
 
 func (b *cgroupBackend) RequiresRebuild() bool {
@@ -32,15 +32,15 @@ func cgroupDestinationDecisions(prefixes []netip.Prefix, action MEBPF.Decision) 
 	return decisions
 }
 
-func cgroupPassDecisions(policy ECommon.BypassCIDRPolicy, bypassPrivate bool) []MEBPF.CIDRDecision {
+func cgroupPassDecisions(policy MEBPF.BypassCIDRPolicy, bypassPrivate bool) []MEBPF.CIDRDecision {
 	prefixes := policy.Prefixes()
 	if bypassPrivate {
-		prefixes = append(prefixes, ECommon.PrivateAddressPrefixes()...)
+		prefixes = append(prefixes, privateAddressPrefixes()...)
 	}
 	return cgroupDestinationDecisions(prefixes, MEBPF.DecisionPass)
 }
 
-func cgroupUIDDecisions(policy ECommon.LocalPolicy) (MEBPF.Decision, []MEBPF.UIDDecision) {
+func cgroupUIDDecisions(policy localPolicyConfig) (MEBPF.Decision, []MEBPF.UIDDecision) {
 	defaultAction := MEBPF.DecisionIntercept
 	var decisions []MEBPF.UIDDecision
 	if policy.IncludeUIDConfigured || len(policy.IncludeUID) > 0 {
@@ -55,11 +55,11 @@ func cgroupUIDDecisions(policy ECommon.LocalPolicy) (MEBPF.Decision, []MEBPF.UID
 	return defaultAction, decisions
 }
 
-func (i *Inbound) cgroupPortDecisions(ranges []ECommon.PortRange) []MEBPF.PortDecision {
+func (i *Inbound) cgroupPortDecisions(ranges []portRange) []MEBPF.PortDecision {
 	return i.destinationPortDecisions(ranges, i.localDNSMode, false)
 }
 
-func (i *Inbound) destinationPortDecisions(ranges []ECommon.PortRange, mode string, allowDrop bool) []MEBPF.PortDecision {
+func (i *Inbound) destinationPortDecisions(ranges []portRange, mode string, allowDrop bool) []MEBPF.PortDecision {
 	var protocols []uint8
 	if i.enableTCP {
 		protocols = append(protocols, MEBPF.ProtocolTCP)
@@ -68,10 +68,10 @@ func (i *Inbound) destinationPortDecisions(ranges []ECommon.PortRange, mode stri
 		protocols = append(protocols, MEBPF.ProtocolUDP)
 	}
 	dns := MEBPF.PortDecision{Port: 53, Action: MEBPF.DecisionIntercept}
-	switch toCommonDNSMode(mode) {
-	case ECommon.DNSModeOff:
+	switch mode {
+	case dnsModeOff:
 		dns.Action = MEBPF.DecisionPass
-	case ECommon.DNSModeRespectPolicy:
+	case dnsModeRespectPolicy, dnsModeRespectBypass:
 		dns.AfterSelectors = true
 	}
 	seen := make(map[uint16]struct{})
@@ -88,9 +88,9 @@ func (i *Inbound) destinationPortDecisions(ranges []ECommon.PortRange, mode stri
 			}
 			seen[p] = struct{}{}
 			decision := MEBPF.PortDecision{Port: p, Action: MEBPF.DecisionPass}
-			if r.Action != ECommon.PortPolicyBypass {
+			if r.Action != portPolicyBypass {
 				// The drop still shadows any later overlapping bypass on cgroup.
-				if !allowDrop || r.Action != ECommon.PortPolicyDropIfSelected {
+				if !allowDrop || r.Action != portPolicyDropIfSelected {
 					continue
 				}
 				decision.Action = MEBPF.DecisionIntercept
@@ -181,22 +181,11 @@ func (b *cgroupBackend) sweepUDPRecovery(idle time.Duration, budget uint32) (boo
 	return result.Complete, err
 }
 
-func (b *cgroupBackend) MapMaintenance() []ECommon.MapMaintenance {
+func (b *cgroupBackend) MapMaintenance() []mapMaintenance {
 	b.maintenanceMu.Lock()
 	defer b.maintenanceMu.Unlock()
 	if b.maintenance.Passes == 0 {
 		return nil
 	}
-	return []ECommon.MapMaintenance{b.maintenance}
-}
-
-func backendRuntimeResources(resources MEBPF.RuntimeResources) ECommon.RuntimeResources {
-	result := ECommon.RuntimeResources{Error: resources.Error}
-	for _, program := range resources.Programs {
-		result.Programs = append(result.Programs, program.ID)
-	}
-	for _, m := range resources.Maps {
-		result.Maps = append(result.Maps, m.ID)
-	}
-	return result
+	return []mapMaintenance{b.maintenance}
 }

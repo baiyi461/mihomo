@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+	MEBPF "github.com/metacubex/mihomo-ebpf"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
 
@@ -57,10 +57,10 @@ func (i *Inbound) resolveAndroidUIDPolicy() error {
 // resolveAndroidUIDRanges expands the Android user/package policy into concrete
 // UID ranges, preserving any pre-existing include/exclude UID ranges.
 func resolveAndroidUIDRanges(
-	policy ECommon.LocalPolicy,
+	policy localPolicyConfig,
 	options *androidUIDOptions,
 	packageManager tun.PackageManager,
-) ([]ECommon.UIDRange, []ECommon.UIDRange) {
+) ([]MEBPF.UIDRange, []MEBPF.UIDRange) {
 	tunOptions := tun.Options{
 		IncludeUID:         toTunUIDRanges(policy.IncludeUID),
 		ExcludeUID:         toTunUIDRanges(policy.ExcludeUID),
@@ -103,7 +103,7 @@ func (androidUIDErrorHandler) NewError(ctx context.Context, err error) {
 	log.Errorln("[EBPF] resolve Android UID policy: %s", err.Error())
 }
 
-func toTunUIDRanges(uidRanges []ECommon.UIDRange) []ranges.Range[uint32] {
+func toTunUIDRanges(uidRanges []MEBPF.UIDRange) []ranges.Range[uint32] {
 	converted := make([]ranges.Range[uint32], 0, len(uidRanges))
 	for _, uidRange := range uidRanges {
 		converted = append(converted, ranges.New(uidRange.Start, uidRange.End))
@@ -111,10 +111,10 @@ func toTunUIDRanges(uidRanges []ECommon.UIDRange) []ranges.Range[uint32] {
 	return converted
 }
 
-func fromTunUIDRanges(uidRanges []ranges.Range[uint32]) []ECommon.UIDRange {
-	converted := make([]ECommon.UIDRange, 0, len(uidRanges))
+func fromTunUIDRanges(uidRanges []ranges.Range[uint32]) []MEBPF.UIDRange {
+	converted := make([]MEBPF.UIDRange, 0, len(uidRanges))
 	for _, uidRange := range uidRanges {
-		converted = append(converted, ECommon.UIDRange{Start: uidRange.Start, End: uidRange.End})
+		converted = append(converted, MEBPF.UIDRange{Start: uidRange.Start, End: uidRange.End})
 	}
 	return converted
 }

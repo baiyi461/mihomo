@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"slices"
 
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -24,13 +23,13 @@ type staticDestinationIPSetRule interface {
 // Unsupported conditions/actions are barriers because they may need core metadata.
 func compileStaticBypassPolicy(
 	rules []C.Rule,
-	localBasePorts, sharedBasePorts []ECommon.PortRange,
+	localBasePorts, sharedBasePorts []portRange,
 	localDNSMode, sharedDNSMode string,
 	enableTCP, enableUDP bool,
-) ([]netip.Prefix, []string, []ECommon.PortRange) {
+) ([]netip.Prefix, []string, []portRange) {
 	var prefixes []netip.Prefix
 	var ruleSetTags []string
-	var portRanges []ECommon.PortRange
+	var portRanges []portRange
 	hasDrop := false
 
 ruleLoop:
@@ -51,17 +50,17 @@ ruleLoop:
 				break ruleLoop
 			}
 		}
-		action := ECommon.PortPolicyBypass
+		action := portPolicyBypass
 		switch rule.Adapter() {
 		case "DIRECT":
 		case "REJECT-DROP":
-			action = ECommon.PortPolicyDropIfSelected
+			action = portPolicyDropIfSelected
 		default:
 			break ruleLoop
 		}
 		switch rule.RuleType() {
 		case C.IPCIDR:
-			if action != ECommon.PortPolicyBypass || hasDrop {
+			if action != portPolicyBypass || hasDrop {
 				break ruleLoop
 			}
 			prefix, err := netip.ParsePrefix(rule.Payload())
@@ -74,39 +73,39 @@ ruleLoop:
 			if err != nil || len(ranges) == 0 {
 				break ruleLoop
 			}
-			var nextRanges []ECommon.PortRange
-			for _, portRange := range ranges {
-				start, end := portRange.Start(), portRange.End()
+			var nextRanges []portRange
+			for _, r := range ranges {
+				start, end := r.Start(), r.End()
 				if start == 0 || start > end {
 					break ruleLoop
 				}
 				switch {
 				case start < 53 && end > 53:
 					nextRanges = append(nextRanges,
-						ECommon.PortRange{Start: start, End: 52, Action: action},
-						ECommon.PortRange{Start: 54, End: end, Action: action},
+						portRange{Start: start, End: 52, Action: action},
+						portRange{Start: 54, End: end, Action: action},
 					)
 				case start < 53 && end == 53:
-					nextRanges = append(nextRanges, ECommon.PortRange{Start: start, End: 52, Action: action})
+					nextRanges = append(nextRanges, portRange{Start: start, End: 52, Action: action})
 				case start == 53 && end > 53:
-					nextRanges = append(nextRanges, ECommon.PortRange{Start: 54, End: end, Action: action})
+					nextRanges = append(nextRanges, portRange{Start: 54, End: end, Action: action})
 				case start == 53 && end == 53:
 					// DNS remains in the core so its local/remote resolution policy runs.
 				default:
-					nextRanges = append(nextRanges, ECommon.PortRange{Start: start, End: end, Action: action})
+					nextRanges = append(nextRanges, portRange{Start: start, End: end, Action: action})
 				}
 			}
 			candidate := append(slices.Clone(portRanges), nextRanges...)
 			localCandidate := effectiveBypassPortRanges(localBasePorts, candidate, localDNSMode)
 			sharedCandidate := effectiveBypassPortRanges(sharedBasePorts, candidate, sharedDNSMode)
-			if ECommon.ValidatePortPolicy(localCandidate, enableTCP, enableUDP) != nil ||
-				ECommon.ValidatePortPolicy(sharedCandidate, enableTCP, enableUDP) != nil {
+			if validatePortPolicy(localCandidate, enableTCP, enableUDP, true) != nil ||
+				validatePortPolicy(sharedCandidate, enableTCP, enableUDP, true) != nil {
 				break ruleLoop
 			}
 			portRanges = candidate
-			hasDrop = hasDrop || action == ECommon.PortPolicyDropIfSelected
+			hasDrop = hasDrop || action == portPolicyDropIfSelected
 		case C.RuleSet:
-			if action != ECommon.PortPolicyBypass || hasDrop {
+			if action != portPolicyBypass || hasDrop {
 				break ruleLoop
 			}
 			staticRuleSet, ok := rule.(staticDestinationIPSetRule)
@@ -125,32 +124,32 @@ ruleLoop:
 	return prefixes, mergeRuleSetTags(ruleSetTags), portRanges
 }
 
-func combinePortRanges(base, additional []ECommon.PortRange) []ECommon.PortRange {
+func combinePortRanges(base, additional []portRange) []portRange {
 	combined := slices.Clone(base)
 	return append(combined, additional...)
 }
 
-func effectiveBypassPortRanges(base, additional []ECommon.PortRange, dnsMode string) []ECommon.PortRange {
+func effectiveBypassPortRanges(base, additional []portRange, dnsMode string) []portRange {
 	ranges := combinePortRanges(base, additional)
 	if dnsMode == dnsModeOff {
 		return ranges
 	}
-	filtered := make([]ECommon.PortRange, 0, len(ranges)+1)
-	for _, portRange := range ranges {
+	filtered := make([]portRange, 0, len(ranges)+1)
+	for _, r := range ranges {
 		switch {
-		case portRange.Start < 53 && portRange.End > 53:
+		case r.Start < 53 && r.End > 53:
 			filtered = append(filtered,
-				ECommon.PortRange{Start: portRange.Start, End: 52, Action: portRange.Action},
-				ECommon.PortRange{Start: 54, End: portRange.End, Action: portRange.Action},
+				portRange{Start: r.Start, End: 52, Action: r.Action},
+				portRange{Start: 54, End: r.End, Action: r.Action},
 			)
-		case portRange.Start < 53 && portRange.End == 53:
-			filtered = append(filtered, ECommon.PortRange{Start: portRange.Start, End: 52, Action: portRange.Action})
-		case portRange.Start == 53 && portRange.End > 53:
-			filtered = append(filtered, ECommon.PortRange{Start: 54, End: portRange.End, Action: portRange.Action})
-		case portRange.Start == 53 && portRange.End == 53:
+		case r.Start < 53 && r.End == 53:
+			filtered = append(filtered, portRange{Start: r.Start, End: 52, Action: r.Action})
+		case r.Start == 53 && r.End > 53:
+			filtered = append(filtered, portRange{Start: 54, End: r.End, Action: r.Action})
+		case r.Start == 53 && r.End == 53:
 			continue
 		default:
-			filtered = append(filtered, portRange)
+			filtered = append(filtered, r)
 		}
 	}
 	return filtered
@@ -181,7 +180,7 @@ func (i *Inbound) RefreshRulePolicy(ruleMode bool) error {
 	i.policyAccess.Lock()
 	var next []netip.Prefix
 	var nextRuleSetTags []string
-	var nextPorts []ECommon.PortRange
+	var nextPorts []portRange
 	if ruleMode && !i.hasSpecialRuleSet() {
 		next, nextRuleSetTags, nextPorts = compileStaticBypassPolicy(
 			i.ruleSource.Rules(), i.localBypassPort, i.sharedBypassPort,

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 )
 
 const udpIdleSweepBudget = 1024
@@ -231,7 +230,7 @@ func (i *Inbound) expireUDP(cutoff int64, round *udpSweepRound) bool {
 		redirects := i.udpClientTable.expireBatch(cutoff, false, progress)
 		if backend := i.cgroupBackendInstance(); backend != nil {
 			for _, addr := range redirects {
-				_ = backend.DeleteRedirect(ECommon.ProtocolUDP, netip.AddrPortFrom(addr, i.listeners.selectedPort()))
+				_ = backend.DeleteRedirect(MEBPF.ProtocolUDP, netip.AddrPortFrom(addr, i.listeners.selectedPort()))
 			}
 		}
 		i.lifecycleAccess.Unlock()

@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 
@@ -236,7 +236,7 @@ func policyStep[T any](name string, update func([]T) (bool, error), decisions fu
 }
 
 func (i *Inbound) appendBypassPortPolicySteps(steps []reversibleStep) []reversibleStep {
-	appendScope := func(name string, update func([]MEBPF.PortDecision) (bool, error), base []ECommon.PortRange, mode string, compile func([]ECommon.PortRange) []MEBPF.PortDecision) {
+	appendScope := func(name string, update func([]MEBPF.PortDecision) (bool, error), base []portRange, mode string, compile func([]portRange) []MEBPF.PortDecision) {
 		steps = append(steps, policyStep(name, update, func(previous bool) []MEBPF.PortDecision {
 			ports := i.staticBypassPorts
 			if previous {
@@ -248,11 +248,11 @@ func (i *Inbound) appendBypassPortPolicySteps(steps []reversibleStep) []reversib
 	if backend := i.tcBackend(); backend != nil {
 		if i.localTCEnabled() {
 			appendScope("TC local bypass port policy", backend.UpdateLocalPortDecisions, i.localBypassPort, i.localDNSMode,
-				func(ports []ECommon.PortRange) []MEBPF.PortDecision { return i.tcPortDecisions(ports, false) })
+				func(ports []portRange) []MEBPF.PortDecision { return i.tcPortDecisions(ports, false) })
 		}
 		if i.sharedSocketAssignEnabled() {
 			appendScope("TC shared bypass port policy", backend.UpdateSharedPortDecisions, i.sharedBypassPort, i.sharedDNSMode,
-				func(ports []ECommon.PortRange) []MEBPF.PortDecision { return i.tcPortDecisions(ports, true) })
+				func(ports []portRange) []MEBPF.PortDecision { return i.tcPortDecisions(ports, true) })
 		}
 	}
 	if backend := i.cgroupBackendInstance(); i.localCgroupEnabled() && backend != nil {
@@ -272,7 +272,7 @@ func (i *Inbound) refreshBypassCIDRsLocked() error {
 	if conflicts := i.fakeIPBypassConflictCount(prefixes); conflicts > 0 {
 		log.Warnln("[EBPF] FakeIP force interception overrides bypass_rule_set CIDRs: overlaps=%d", conflicts)
 	}
-	policy, err := ECommon.CompileBypassCIDRPolicy(prefixes)
+	policy, err := MEBPF.CompileBypassCIDRPolicy(prefixes)
 	if err != nil {
 		return err
 	}
@@ -295,15 +295,15 @@ func (i *Inbound) refreshSplitBypassCIDRsLocked() error {
 	localPrefixes = keepExactBypassPrefixes(localPrefixes)
 	sharedPrefixes = keepExactBypassPrefixes(sharedPrefixes)
 	allPrefixes := append(slices.Clip(localPrefixes), sharedPrefixes...)
-	localPolicy, err := ECommon.CompileBypassCIDRPolicy(localPrefixes)
+	localPolicy, err := MEBPF.CompileBypassCIDRPolicy(localPrefixes)
 	if err != nil {
 		return err
 	}
-	sharedPolicy, err := ECommon.CompileBypassCIDRPolicy(sharedPrefixes)
+	sharedPolicy, err := MEBPF.CompileBypassCIDRPolicy(sharedPrefixes)
 	if err != nil {
 		return err
 	}
-	unionPolicy, err := ECommon.CompileBypassCIDRPolicy(allPrefixes)
+	unionPolicy, err := MEBPF.CompileBypassCIDRPolicy(allPrefixes)
 	if err != nil {
 		return err
 	}
@@ -314,10 +314,10 @@ func (i *Inbound) refreshSplitBypassCIDRsLocked() error {
 	return i.applyBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy, dnsPrefixes)
 }
 
-func (i *Inbound) applyBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy ECommon.BypassCIDRPolicy, dnsPrefixes []netip.Prefix) error {
+func (i *Inbound) applyBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy MEBPF.BypassCIDRPolicy, dnsPrefixes []netip.Prefix) error {
 	i.expectBypassPolicy(localPolicy, sharedPolicy)
 	var steps []reversibleStep
-	appendScope := func(name string, update func([]MEBPF.CIDRDecision) (bool, error), next, before ECommon.BypassCIDRPolicy, bypassPrivate bool) {
+	appendScope := func(name string, update func([]MEBPF.CIDRDecision) (bool, error), next, before MEBPF.BypassCIDRPolicy, bypassPrivate bool) {
 		steps = append(steps, policyStep(name, update, func(previous bool) []MEBPF.CIDRDecision {
 			if previous {
 				return cgroupPassDecisions(before, bypassPrivate)
@@ -350,7 +350,7 @@ func (i *Inbound) applyBypassPolicyLocked(localPolicy, sharedPolicy, unionPolicy
 	return nil
 }
 
-func (i *Inbound) expectBypassPolicy(local, shared ECommon.BypassCIDRPolicy) {
+func (i *Inbound) expectBypassPolicy(local, shared MEBPF.BypassCIDRPolicy) {
 	i.bypassPolicyState.expect(
 		policyScopeSnapshot{prefixes: local.Prefixes(), ports: effectiveBypassPortRanges(i.localBypassPort, i.staticBypassPorts, i.localDNSMode)},
 		policyScopeSnapshot{prefixes: shared.Prefixes(), ports: effectiveBypassPortRanges(i.sharedBypassPort, i.staticBypassPorts, i.sharedDNSMode)},
@@ -378,7 +378,7 @@ func (i *Inbound) bypassPolicyBackendNames() (local, shared []string) {
 // commitBypassPolicyLocked records the policies the data planes now hold and
 // republishes what is derived from every scope at once: the DNS fake-ip set and
 // the TUN coexistence policy, both built from the union.
-func (i *Inbound) commitBypassPolicyLocked(local, shared, union ECommon.BypassCIDRPolicy, dnsPrefixes []netip.Prefix) {
+func (i *Inbound) commitBypassPolicyLocked(local, shared, union MEBPF.BypassCIDRPolicy, dnsPrefixes []netip.Prefix) {
 	i.appliedStaticBypassPorts = slices.Clone(i.staticBypassPorts)
 	i.bypassRuleSetPolicy = local
 	i.sharedBypassRuleSetPolicy = shared

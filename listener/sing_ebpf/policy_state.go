@@ -6,8 +6,6 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
-
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
 )
 
 type PolicyBackendDiagnostics struct {
@@ -38,7 +36,7 @@ type PolicyConvergenceDiagnostics struct {
 
 type policyScopeSnapshot struct {
 	prefixes []netip.Prefix
-	ports    []ECommon.PortRange
+	ports    []portRange
 }
 
 func (s policyScopeSnapshot) clone() policyScopeSnapshot {

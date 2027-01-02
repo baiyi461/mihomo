@@ -10,7 +10,7 @@ import (
 
 	MEBPF "github.com/metacubex/mihomo-ebpf"
 	"github.com/metacubex/mihomo/adapter/inbound"
-	ECommon "github.com/metacubex/mihomo/common/ebpf"
+
 	"github.com/metacubex/mihomo/common/pool"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -40,7 +40,7 @@ func (s *sharedRewrite) NewConnection(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
-	original, flow, err := backend.LookupFlow(ECommon.ProtocolTCP, client, tokenDestination)
+	original, flow, err := backend.LookupFlow(MEBPF.ProtocolTCP, client, tokenDestination)
 	s.lifecycleAccess.RUnlock()
 	if errors.Is(err, unix.ENOENT) {
 		s.tcpWarnings.warn(s.inbound.logWarn, "missing shared-network TCP redirect state: client=", client)
@@ -119,7 +119,7 @@ func (s *sharedRewrite) NewPacket(data []byte, oob []byte, source netip.AddrPort
 	destination, clientState := s.sharedUDPClientTable.cachedPacketState(client, tokenAddress)
 	if !destination.IsValid() {
 		tokenDestination := netip.AddrPortFrom(tokenAddress, s.listeners.selectedPort())
-		original, flow, err := backend.LookupFlow(ECommon.ProtocolUDP, client, tokenDestination)
+		original, flow, err := backend.LookupFlow(MEBPF.ProtocolUDP, client, tokenDestination)
 		if err != nil {
 			s.udpWarnings.originalDestination.warn(s.inbound.logWarn, "lookup shared-network UDP original destination: ", err)
 			_ = pool.Put(data)

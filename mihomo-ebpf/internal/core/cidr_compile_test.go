@@ -93,6 +93,27 @@ func TestCIDRDecisionCapacityAfterNormalization(t *testing.T) {
 	}
 }
 
+func TestBypassCIDRUserspaceUnionIsNotBoundedByOneKernelMap(t *testing.T) {
+	rules := sparsePassDecisions(maxDestinationCIDRPolicyEntries + 1)
+	prefixes := make([]netip.Prefix, 0, len(rules)+2)
+	for _, rule := range rules {
+		prefixes = append(prefixes, rule.Prefix)
+	}
+	prefixes = append(prefixes, netip.Prefix{}, netip.MustParsePrefix("::ffff:192.0.2.0/120"))
+	policy, err := CompileBypassCIDRPolicy(prefixes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4, v6 := policy.Counts()
+	if v4 != len(rules)+1 || v6 != 0 {
+		t.Fatalf("normalized union counts = %d, %d", v4, v6)
+	}
+	policy.Prefixes()[0] = netip.Prefix{}
+	if !policy.Prefixes()[0].IsValid() {
+		t.Fatal("callers can mutate the compiled union")
+	}
+}
+
 func TestDestinationCIDRDeltaOwnership(t *testing.T) {
 	a, b, c, d := netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("203.0.113.0/24")
 	old, next := []netip.Prefix{a, c}, []netip.Prefix{b, c, d}

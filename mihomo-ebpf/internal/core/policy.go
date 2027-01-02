@@ -4,8 +4,10 @@ package core
 
 import (
 	"encoding/binary"
+	"iter"
 	"math/bits"
 	"net/netip"
+	"slices"
 	"sort"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -34,6 +36,21 @@ type ipv4CIDRLPMKey struct {
 type ipv6CIDRLPMKey struct {
 	PrefixLength uint32
 	Address      [16]byte
+}
+
+// BypassCIDRPolicy is a normalized, immutable dual-stack prefix set.
+type BypassCIDRPolicy struct{ dualStackCIDRPrefixes }
+
+func (p BypassCIDRPolicy) Counts() (ipv4, ipv6 int) { return len(p.ipv4), len(p.ipv6) }
+
+func (p BypassCIDRPolicy) Prefixes() []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(p.ipv4)+len(p.ipv6))
+	return append(append(prefixes, p.ipv4...), p.ipv6...)
+}
+
+func CompileBypassCIDRPolicy(prefixes []netip.Prefix) (BypassCIDRPolicy, error) {
+	policy, err := normalizeCIDRPrefixes(slices.Values(prefixes))
+	return BypassCIDRPolicy{policy}, err
 }
 
 func compileUIDActionPolicy(decisions []UIDDecision, defaultAction Decision) ([]uidLPMKey, bool, error) {
@@ -172,7 +189,11 @@ func compileCIDRDecisions(rules []CIDRDecision, action Decision, echoOnly bool) 
 		}
 		p := r.Prefix
 		if p != p.Masked() || p.Addr().Is4In6() || !canonicalSuccessor(last, p) {
-			return normalizeCIDRDecisions(rules, selected)
+			policy, err := normalizeCIDRDecisions(rules, selected)
+			if err == nil && max(len(policy.ipv4), len(policy.ipv6)) > maxDestinationCIDRPolicyEntries {
+				return dualStackCIDRPrefixes{}, ErrPolicyCapacity
+			}
+			return policy, err
 		}
 		if p.Addr().Is4() {
 			n4++
@@ -211,13 +232,23 @@ func canonicalSuccessor(prev, next netip.Prefix) bool {
 }
 
 func normalizeCIDRDecisions(rules []CIDRDecision, selected func(CIDRDecision) bool) (dualStackCIDRPrefixes, error) {
+	return normalizeCIDRPrefixes(func(yield func(netip.Prefix) bool) {
+		for _, rule := range rules {
+			if selected(rule) && !yield(rule.Prefix) {
+				return
+			}
+		}
+	})
+}
+
+func normalizeCIDRPrefixes(prefixes iter.Seq[netip.Prefix]) (dualStackCIDRPrefixes, error) {
 	var ipv4Builder netipx.IPSetBuilder
 	var ipv6Builder netipx.IPSetBuilder
-	for _, r := range rules {
-		if !selected(r) {
+	for prefix := range prefixes {
+		if !prefix.IsValid() {
 			continue
 		}
-		prefix := r.Prefix.Masked()
+		prefix = prefix.Masked()
 		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
 			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked()
 		}
@@ -235,11 +266,7 @@ func normalizeCIDRDecisions(rules []CIDRDecision, selected func(CIDRDecision) bo
 	if err != nil {
 		return dualStackCIDRPrefixes{}, err
 	}
-	policy := dualStackCIDRPrefixes{ipv4: ipv4Set.Prefixes(), ipv6: ipv6Set.Prefixes()}
-	if max(len(policy.ipv4), len(policy.ipv6)) > maxDestinationCIDRPolicyEntries {
-		return dualStackCIDRPrefixes{}, ErrPolicyCapacity
-	}
-	return policy, nil
+	return dualStackCIDRPrefixes{ipv4: ipv4Set.Prefixes(), ipv6: ipv6Set.Prefixes()}, nil
 }
 
 // Count unchanged entries before allocating the two writable rollback

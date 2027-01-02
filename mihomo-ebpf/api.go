@@ -17,6 +17,8 @@ type (
 	CIDRDecision                   = core.CIDRDecision
 	PortDecision                   = core.PortDecision
 	UIDDecision                    = core.UIDDecision
+	UIDRange                       = core.UIDRange
+	BypassCIDRPolicy               = core.BypassCIDRPolicy
 	MACDecision                    = core.MACDecision
 	MACAddress                     = core.MACAddress
 	MarkMatch                      = core.MarkMatch
@@ -173,6 +175,12 @@ var ErrTCReturnRoute = core.ErrTCReturnRoute
 // semantics such as DNS, FakeIP and rule-sets must be compiled by the caller.
 func CompileActionPolicy(config ActionPolicy) (CompiledPolicy, error) {
 	return core.CompileActionPolicy(config)
+}
+
+// CompileBypassCIDRPolicy normalizes a userspace bypass set without imposing
+// kernel map capacity; a union may span multiple independently bounded maps.
+func CompileBypassCIDRPolicy(prefixes []netip.Prefix) (BypassCIDRPolicy, error) {
+	return core.CompileBypassCIDRPolicy(prefixes)
 }
 
 func DefaultCgroupMapCapacity() CgroupMapCapacity {
